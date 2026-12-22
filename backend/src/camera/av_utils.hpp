@@ -19,8 +19,12 @@ namespace avx {
 
 class Interrupt {
 public:
-    // монотонный дедлайн в мс; LLONG_MAX = дедлайн не активен
-    std::atomic<long long> deadline_ms_{std::numeric_limits<long long>::max()};
+    // running/reload — флаги модуля: остановка и смена настроек прерывают
+    // чтение сразу, а не через полминуты по таймауту (иначе docker stop
+    // не укладывался в stop_grace_period при мёртвой камере)
+    explicit Interrupt(const std::atomic<bool>* running = nullptr,
+                       const std::atomic<bool>* reload = nullptr)
+        : running_(running), reload_(reload) {}
 
     static long long now_ms() {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -30,13 +34,20 @@ public:
 
     // взвести таймер: операция обязана уложиться в sec секунд
     void arm_seconds(int sec) { deadline_ms_ = now_ms() + sec * 1000LL; }
-    void disarm() { deadline_ms_ = std::numeric_limits<long long>::max(); }
 
     // сигнатура совместима с AVIOInterruptCB (int(void*))
     static int check(void* opaque) {
-        auto* self = static_cast<Interrupt*>(opaque);
+        const auto* self = static_cast<const Interrupt*>(opaque);
+        if (self->running_ && !self->running_->load()) return 1;
+        if (self->reload_ && self->reload_->load()) return 1;
         return now_ms() > self->deadline_ms_.load() ? 1 : 0;
     }
+
+private:
+    const std::atomic<bool>* running_;
+    const std::atomic<bool>* reload_;
+    // монотонный дедлайн в мс; LLONG_MAX = дедлайн не активен
+    std::atomic<long long> deadline_ms_{std::numeric_limits<long long>::max()};
 };
 
 }  // namespace avx

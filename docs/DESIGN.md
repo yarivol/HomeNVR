@@ -46,14 +46,19 @@ backend/
     ├── main.cpp          # точка входа, роутинг, сборка компонентов
     ├── api/              # REST API: auth, setup wizard, camera, storage (ТЗ §40)
     ├── auth/             # argon2id хеширование, сессии (HttpOnly cookie), require_user/require_admin
-    ├── camera/           # ONVIF-клиент (WS-Security), RTSP probe (libavformat),
+    ├── camera/           # ONVIF-клиент (WS-Security, при ответе 401 — HTTP Digest; время берёт
+    │                     # с часов камеры), discovery (поиск потоков), RTSP probe (libavformat),
     │                     # CameraManager: state machine + exponential backoff reconnect (ТЗ §57)
-    ├── recorder/         # SegmentRecorder: RTSP → MP4 сегменты 5 мин, stream copy,
+    ├── recorder/         # SegmentRecorder (чтение потока, режимы) + SegmentWriter (файл и
+    │                     # строка в БД) + AudioTranscoder (G.711 → AAC: MP4 не умеет G.711).
+    │                     # RTSP → MP4 сегменты 5 мин, stream copy,
     │                     # ротация на кейфрейме, fMP4 (файл читаем даже при обрыве), metadata в БД.
     │                     # Режимы записи (ТЗ §18): continuous (всегда) | motion (pre-buffer
     │                     # кольцевой буфер 10с + запись пока есть движение + cooldown 10с,
     │                     # события от MotionDetector)
     ├── stream/           # LiveStream: ffmpeg RTSP→HLS под супервизором (ТЗ §73.1)
+    ├── media/            # archive_range: выборка куска архива по времени (общая для
+    │                     # просмотра и экспорта), обрезка по inpoint/outpoint
     ├── exporter/         # Exporter: очередь экспортов, concat сегментов → MP4 (stream copy),
     │                     # TTL 1 час, статусы QUEUED/PROCESSING/READY/FAILED/EXPIRED (ТЗ §38)
     ├── motion/           # MotionDetector: OpenCV pipeline (ТЗ §21) на суб-потоке,
@@ -65,7 +70,8 @@ backend/
     │                     # чистка HLS-сессий архива старше 2 часов
     ├── ws/               # WebSocket-хаб, broadcast событий (ТЗ §41), авторизация по сессии
     ├── db/               # libpqxx: подключение с retry, авто-реконнект при обрыве, миграции
-    └── common/           # конфиг из env, AES-256-GCM для секретов камеры (ТЗ §39)
+    └── common/           # конфиг из env, AES-256-GCM для секретов камеры (ТЗ §39),
+                          # process: запуск ffmpeg (чистая маска сигналов, таймауты, лог)
 ```
 
 ### Reconnect state machine (ТЗ §57)
@@ -78,8 +84,8 @@ CONNECTED → DISCONNECTED → RECONNECTING → CONNECTED
 
 ### Live view и архив (ТЗ §73.1, §73.2)
 
-- **Live:** backend запускает FFmpeg (RTSP → HLS, stream copy) и отдаёт плейлист/сегменты через `/api/live`. Задержка 2–5 сек. WebRTC — post-MVP.
-- **Архив:** backend генерирует HLS-плейлист из записанных сегментов на лету (remux MP4→HLS со stream copy — дёшево). Seek по плейлисту, склейка файлов не нужна.
+- **Live:** backend запускает FFmpeg (RTSP → HLS, видео stream copy, звук в AAC) с суб-потока, если он есть, и отдаёт плейлист/сегменты через `/stream/live/`. Задержка 2–5 сек. WebRTC — post-MVP.
+- **Архив:** `POST /api/archive/session {start, end}` (до 2 ч) — HLS-плейлист из записанных сегментов на лету (remux MP4→HLS со stream copy — дёшево). В ответе `url` и `parts: [{at, offset, duration}]`: какому реальному времени (мс) соответствует секунда плеера, с учётом дыр в записи. UI просит куски по 10 минут и подгружает следующий сам.
 - **Скачивание:** только здесь сегменты склеиваются в единый MP4 (export).
 
 ### Суб-поток (ТЗ §73.3)
@@ -88,7 +94,10 @@ CONNECTED → DISCONNECTED → RECONNECTING → CONNECTED
 
 ### Motion pipeline (ТЗ §21, §60)
 
-Кадры берутся из суб-потока (или уменьшенной копии основного) — минимальная нагрузка на CPU. Поддержка зон detection/ignore, pre-buffer (кольцевой буфер кадров ~10 сек).
+Кадры берутся из суб-потока (или уменьшенной копии основного) — минимальная нагрузка на CPU.
+Движение = кадр отличается от фона (плавно обновляемого среднего; даёт силуэт объекта целиком)
+И внутри силуэта что-то меняется между соседними кадрами (иначе «движением» были бы
+припаркованная машина и включённый свет). Поддержка зон detection/ignore, pre-buffer (кольцевой буфер кадров ~10 сек).
 
 ### Запись
 
@@ -123,6 +132,15 @@ CONNECTED → DISCONNECTED → RECONNECTING → CONNECTED
 См. ТЗ §40. Аутентификация — сессия (HttpOnly cookie). Каждый защищённый endpoint проверяет роль. `/api/admin/*` — только ADMIN.
 
 Дополнительно: `GET /api/admin/logs?lines=N` — хвост файлового лога backend (для вкладки «Логи»).
+
+| Endpoint | Что делает |
+|---|---|
+| `GET /api/recordings?from=&to=`, `GET /api/events?from=&to=` | Период в миллисекундах: границы суток считает браузер в своём поясе. `?date=ГГГГ-ММ-ДД` — сутки UTC, для скриптов |
+| `POST /api/camera/test` | Проверка без сохранения; пустой пароль — взять сохранённый. Доступен без входа, пока не создан первый пользователь (мастер настройки) |
+| `POST /api/camera/autodetect` | Найти потоки через ONVIF и сохранить: запись — самый крупный профиль, live и движение — самый мелкий |
+
+Время во всех ответах — ISO 8601 UTC.
+
 Видео-параметры камеры (ТЗ §29/§45): `GET /api/camera/video` (текущие + опции) и
 `PATCH /api/camera/video` (resolution/FPS/bitrate через ONVIF SetVideoEncoderConfiguration
 с полным resend конфигурации и перечитыванием-проверкой; без ONVIF — понятная ошибка).
@@ -137,13 +155,15 @@ WebSocket (`/ws`): realtime события `camera.*`, `motion.*`, `recording.*`
 /setup            — мастер первого запуска: создание админа, настройка камеры (ТЗ §73.5)
 /login            — авторизация (username + password)
 /                 — главная: live HLS-плеер, статус камеры, последние события, WS-realtime
-/archive          — выбор даты, список сегментов, HLS-просмотр, скачивание MP4
-/events           — события движения за выбранный день с thumbnails
+/archive          — шкала времени за день (записи + события), просмотр с любого момента, скорость,
+                    скачивание фрагмента; ?at=<ISO> — открыть момент события
+/events           — события движения за выбранный день с thumbnails, просмотр и скачивание
 /admin            — 8 вкладок: камера, видео, запись, motion, хранилище, пользователи, система, логи
 ```
 
 Ключевые файлы: `lib/api.ts` (fetch + редирект на 401), `lib/useAuth.ts` (guard + setup-check),
-`components/HlsPlayer.tsx` (hls.js, нативный HLS в Safari).
+`lib/time.ts` (сутки в поясе браузера), `components/HlsPlayer.tsx` (hls.js, нативный HLS в Safari),
+`components/Timeline.tsx` (шкала архива), `components/ZoneEditor.tsx` (зоны движения).
 
 - Локализация: русские строки инлайн в страницах (locales/ — удалён как мёртвый код)
 - Аутентификация: HttpOnly session cookie, срок 7 дней

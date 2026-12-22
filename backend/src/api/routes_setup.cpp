@@ -9,16 +9,12 @@
 
 #include "../auth/password_hash.hpp"
 #include "../common/crypto.hpp"
-#include "../recorder/segment_recorder.hpp"
+#include "../camera/discovery.hpp"
+#include "../camera/rtsp_url.hpp"
+#include "common.hpp"
 
 namespace api {
 namespace {
-
-crow::response json_error(int code, const std::string& msg) {
-    crow::json::wvalue res;
-    res["error"] = msg;
-    return crow::response(code, res);
-}
 
 bool has_users(db::Database& db) {
     return db.tx([](pqxx::work& w) {
@@ -26,16 +22,10 @@ bool has_users(db::Database& db) {
     });
 }
 
-// L6 аудита: RTSP URL из админки уходит в ffmpeg/libav — допускаем только
-// rtsp:// и rtsps:// (иначе admin может подсунуть file:/http:/unix:)
-bool valid_rtsp_url(const std::string& u) {
-    return u.rfind("rtsp://", 0) == 0 || u.rfind("rtsps://", 0) == 0;
-}
-
 }  // namespace
 
 void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::string& key_hex,
-                           CameraManager& cam, SegmentRecorder& recorder) {
+                           const std::function<void()>& reload_streams) {
     // GET /api/setup/status — нужен frontend'у, чтобы показать wizard
     CROW_ROUTE(app, "/api/setup/status")([&db] {
         crow::json::wvalue res;
@@ -45,9 +35,9 @@ void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::st
 
     // POST /api/setup {username, password, camera: {name, ip, onvif_port, username, password, rtsp_url, rtsp_sub_url}}
     CROW_ROUTE(app, "/api/setup").methods(crow::HTTPMethod::POST)(
-        [&db, &key_hex, &cam, &recorder](const crow::request& req) {
+        [&db, &key_hex, &reload_streams](const crow::request& req) {
             if (has_users(db))
-                return json_error(403, "Setup already completed");
+                return json_error(403, "Система уже настроена");
 
             const auto body = crow::json::load(req.body);
             if (!body || !body.has("username") || !body.has("password"))
@@ -78,12 +68,12 @@ void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::st
                     c_pass  = std::string(c["password"].s());
                     if (c.has("rtsp_url") && !std::string(c["rtsp_url"].s()).empty()) {
                         c_rtsp = std::string(c["rtsp_url"].s());
-                        if (!valid_rtsp_url(*c_rtsp))
+                        if (!rtsp::valid_url(*c_rtsp))
                             return json_error(400, "RTSP URL должен начинаться с rtsp://");
                     }
                     if (c.has("rtsp_sub_url") && !std::string(c["rtsp_sub_url"].s()).empty()) {
                         c_rtsp_sub = std::string(c["rtsp_sub_url"].s());
-                        if (!valid_rtsp_url(*c_rtsp_sub))
+                        if (!rtsp::valid_url(*c_rtsp_sub))
                             return json_error(400, "RTSP URL должен начинаться с rtsp://");
                     }
                 }
@@ -117,18 +107,8 @@ void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::st
                             crypto::encrypt(*c_pass, key_hex));
 
                         // RTSP URL'ы — зашифрованы, наружу не отдаются (ТЗ §39)
-                        if (c_rtsp.has_value())
-                            w.exec_params(
-                                "INSERT INTO camera_profiles (camera_id, profile_name, is_substream, rtsp_url_encrypted) "
-                                "VALUES (1, $1, false, $2) "
-                                "ON CONFLICT DO NOTHING",
-                                "main", crypto::encrypt(*c_rtsp, key_hex));
-                        if (c_rtsp_sub.has_value())
-                            w.exec_params(
-                                "INSERT INTO camera_profiles (camera_id, profile_name, is_substream, rtsp_url_encrypted) "
-                                "VALUES (1, $1, true, $2) "
-                                "ON CONFLICT DO NOTHING",
-                                "sub", crypto::encrypt(*c_rtsp_sub, key_hex));
+                        if (c_rtsp.has_value()) discovery::save_url(w, key_hex, false, *c_rtsp);
+                        if (c_rtsp_sub.has_value()) discovery::save_url(w, key_hex, true, *c_rtsp_sub);
                     }
                     w.exec("UPDATE system_settings SET value = 'true', updated_at = now() "
                            "WHERE key = 'setup_completed'");
@@ -139,11 +119,24 @@ void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::st
             }
 
             spdlog::info("setup completed, admin '{}' created", username);
-            cam.reload();
-            recorder.reload();
-
             crow::json::wvalue res;
             res["ok"] = true;
+
+            // адрес потока не указан — ищем его сами через ONVIF. Неудача не
+            // отменяет настройку: камеру можно донастроить в админке
+            if (c_name.has_value() && !c_rtsp.has_value()) {
+                bool found = false;
+                try {
+                    const auto streams =
+                        discovery::find_streams(*c_ip, c_port.value_or(80), *c_user, *c_pass);
+                    found = streams.main.has_value();
+                    db.tx([&](pqxx::work& w) { discovery::save(w, key_hex, streams); });
+                } catch (const std::exception& e) {
+                    spdlog::error("setup: camera discovery failed: {}", e.what());
+                }
+                res["camera_found"] = found;
+            }
+            reload_streams();
             return crow::response(200, res);
         });
 }

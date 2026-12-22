@@ -1,18 +1,22 @@
 #include "exporter.hpp"
 
 #include <spdlog/spdlog.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 #include <chrono>
 #include <filesystem>
-#include <fstream>
 #include <optional>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_set>
 
+#include "../media/archive_range.hpp"
+
 namespace fs = std::filesystem;
+
+namespace {
+// потолок на один экспорт: зависший ffmpeg не должен навсегда блокировать очередь
+constexpr int kExportTimeoutSec = 30 * 60;
+}  // namespace
 
 Exporter::Exporter(db::Database& db, std::string recordings_path, std::string exports_path)
     : db_(db),
@@ -70,12 +74,16 @@ long long Exporter::create(const std::string& start_iso, const std::string& end_
         return db_.tx([&](pqxx::work& w) {
             const auto r = w.exec_params(
                 "INSERT INTO exports (camera_id, start_time, end_time, status, expires_at) "
-                "VALUES (1, $1::timestamptz, $2::timestamptz, 'QUEUED', now() + interval '1 hour') "
+                "SELECT 1, $1::timestamptz, $2::timestamptz, 'QUEUED', now() + interval '1 hour' "
+                "WHERE $2::timestamptz > $1::timestamptz "
+                "  AND $2::timestamptz - $1::timestamptz <= interval '24 hours' "
                 "RETURNING id",
                 start_iso, end_iso);
+            if (r.empty())
+                throw std::invalid_argument("Конец должен быть позже начала, период не больше суток");
             return r[0]["id"].as<long long>();
         });
-    } catch (const std::exception& e) {
+    } catch (const pqxx::data_exception&) {
         throw std::invalid_argument("Некорректный период времени");
     }
 }
@@ -101,127 +109,55 @@ std::optional<Exporter::ExportInfo> Exporter::get(long long id) {
 }
 
 void Exporter::process(long long id, const std::string& start_iso, const std::string& end_iso) {
-    auto set_status = [&](const char* status, const std::string& file = "") {
-        db_.tx([&](pqxx::work& w) {
-            if (file.empty())
-                w.exec_params("UPDATE exports SET status=$1 WHERE id=$2", status, id);
-            else
-                w.exec_params("UPDATE exports SET status=$1, file_path=$2 WHERE id=$3",
-                              status, file, id);
-        });
+    const std::string payload = "{\"id\":" + std::to_string(id) + "}";
+    auto emit = [&](const char* event) {
+        if (event_fn_) event_fn_(event, payload);
     };
+    const std::string out_name = "export_" + std::to_string(id) + ".mp4";
+    const auto out_path = fs::path(exports_path_) / out_name;
 
     try {
-        set_status("PROCESSING");
+        db_.tx([&](pqxx::work& w) {
+            w.exec_params("UPDATE exports SET status='PROCESSING' WHERE id=$1", id);
+        });
+        emit("export.started");
 
-        // 1. Находим сегменты, пересекающие диапазон (ТЗ §16);
-        //    активный (ещё пишущийся) сегмент тоже включаем — fMP4 читаем на лету
-        std::vector<std::string> segments;
-        int duration_sec = 0;
-        {
-            const auto res = db_.tx([&](pqxx::work& w) {
-                const auto r = w.exec_params(
-                    "SELECT file_path FROM recordings "
-                    "WHERE camera_id=1 "
-                    "  AND started_at < $2::timestamptz "
-                    "  AND COALESCE(ended_at, now()) > $1::timestamptz "
-                    "ORDER BY started_at",
-                    start_iso, end_iso);
-                std::vector<std::string> out;
-                for (const auto& row : r) {
-                    // пропускаем отсутствующие на диске файлы — один потерянный
-                    // сегмент не должен валить весь экспорт
-                    const auto p = std::string(row["file_path"].as<std::string>());
-                    if (fs::exists(fs::path(recordings_path_) / p))
-                        out.push_back(p);
-                    else
-                        spdlog::warn("export: файл сегмента отсутствует на диске, пропускаем: {}", p);
-                }
-                const auto d = w.exec_params(
-                    "SELECT GREATEST(1, LEAST(86400, "
-                    "EXTRACT(EPOCH FROM ($2::timestamptz - $1::timestamptz))::int))",
-                    start_iso, end_iso);
-                return std::make_pair(std::move(out), d[0][0].as<int>());
-            });
-            segments = std::move(res.first);
-            duration_sec = res.second;
-        }
+        const auto range = media::find_range(db_, recordings_path_, start_iso, end_iso);
+        if (range.parts.empty()) throw std::runtime_error("no segments in range");
 
-        if (segments.empty()) {
-            spdlog::warn("export {}: no segments in range", id);
-            set_status("FAILED");
-            return;
-        }
+        // экспорт не должен забить диск и остановить запись. x2 — faststart
+        // переписывает файл вторым проходом
+        std::error_code ec;
+        const auto space = fs::space(exports_path_, ec);
+        if (!ec && static_cast<double>(range.bytes()) * 2 > static_cast<double>(space.available))
+            throw std::runtime_error("not enough disk space");
 
-        // 2. Список для concat demuxer
-        const std::string list_file = exports_path_ + "/list_" + std::to_string(id) + ".txt";
-        {
-            std::ofstream f(list_file);
-            for (const auto& seg : segments)
-                f << "file '" << (fs::path(recordings_path_) / seg).generic_string() << "'\n";
-        }
+        const std::string list = exports_path_ + "/list_" + std::to_string(id) + ".txt";
+        if (!media::render(range, list, {"-movflags", "+faststart", out_path.generic_string()},
+                           kExportTimeoutSec, "export " + std::to_string(id), &running_))
+            throw std::runtime_error("ffmpeg failed");
 
-        // 3-5. ffmpeg: concat + stream copy → MP4 (ТЗ §15)
-        const std::string out_name = "export_" + std::to_string(id) + ".mp4";
-        const std::string out_path = (fs::path(exports_path_) / out_name).generic_string();
-
-        const pid_t pid = fork();
-        if (pid < 0) {
-            // fork не удался — waitpid(-1) ждал бы ЧУЖОЙ процесс (ffmpeg live-стрима)
-            spdlog::error("export {}: fork failed", id);
-            fs::remove(list_file);
-            set_status("FAILED");
-            return;
-        }
-        if (pid == 0) {
-            const std::string dur = std::to_string(duration_sec);
-            execlp("ffmpeg", "ffmpeg",
-                   "-loglevel", "error", "-y",
-                   "-f", "concat", "-safe", "0",
-                   "-i", list_file.c_str(),
-                   "-c", "copy",
-                   "-t", dur.c_str(),
-                   "-movflags", "+faststart",
-                   out_path.c_str(),
-                   static_cast<char*>(nullptr));
-            _exit(127);
-        }
-
-        int status = 0;
-        // потолок 10 минут: зависший ffmpeg не должен навсегда блокировать
-        // очередь экспортов и stop(); при остановке backend'а — завершаем сразу
-        bool reaped = false;
-        for (int i = 0; i < 6000; ++i) {
-            if (waitpid(pid, &status, WNOHANG) > 0) { reaped = true; break; }
-            if (!running_) {
-                kill(pid, SIGTERM);
-                usleep(500'000);
-                break;
-            }
-            usleep(100'000);
-        }
-        if (!reaped) {
-            spdlog::error("export {}: ffmpeg завис (или остановка backend), убиваем", id);
-            kill(pid, SIGKILL);
-            waitpid(pid, &status, 0);
-        }
-        fs::remove(list_file);
-
-        // 6. Готово
-        if (status == 0 && fs::exists(out_path)) {
-            set_status("READY", out_name);
-            spdlog::info("export {} ready ({} segments)", id, segments.size());
-        } else {
-            spdlog::error("export {}: ffmpeg failed (status {})", id, status);
-            set_status("FAILED");
-            // частичный файл не должен копиться на диске:
-            // cleanup_expired удаляет только READY
-            std::error_code ec;
-            fs::remove(out_path, ec);
-        }
+        // час на скачивание — с момента готовности, а не постановки в очередь
+        db_.tx([&](pqxx::work& w) {
+            w.exec_params(
+                "UPDATE exports SET status='READY', file_path=$1, expires_at=now() + interval '1 hour' "
+                "WHERE id=$2", out_name, id);
+        });
+        spdlog::info("export {} ready ({} segments)", id, range.parts.size());
+        emit("export.completed");
     } catch (const std::exception& e) {
         spdlog::error("export {} failed: {}", id, e.what());
-        try { set_status("FAILED"); } catch (...) {}
+        // частичный файл не должен копиться: cleanup_expired удаляет только READY
+        std::error_code ec;
+        fs::remove(out_path, ec);
+        try {
+            db_.tx([&](pqxx::work& w) {
+                w.exec_params("UPDATE exports SET status='FAILED' WHERE id=$1", id);
+            });
+        } catch (const std::exception& e2) {
+            spdlog::error("export {}: {}", id, e2.what());
+        }
+        emit("export.failed");
     }
 }
 
@@ -246,26 +182,36 @@ void Exporter::cleanup_expired() {
     }
 }
 
-void Exporter::run() {
-    while (running_) {
-        // берём одну задачу из очереди
-        auto task = db_.tx([](pqxx::work& w) -> std::optional<std::tuple<long long, std::string, std::string>> {
-            const auto r = w.exec(
-                "SELECT id, start_time::text, end_time::text FROM exports "
-                "WHERE status='QUEUED' ORDER BY created_at LIMIT 1");
-            if (r.empty()) return std::nullopt;
-            return std::make_tuple(r[0]["id"].as<long long>(),
-                                   r[0]["start_time"].as<std::string>(),
-                                   r[0]["end_time"].as<std::string>());
-        });
+bool Exporter::process_next() {
+    const auto task = db_.tx([](pqxx::work& w) -> std::optional<std::tuple<long long, std::string, std::string>> {
+        const auto r = w.exec(
+            "SELECT id, start_time::text, end_time::text FROM exports "
+            "WHERE status='QUEUED' ORDER BY created_at LIMIT 1");
+        if (r.empty()) return std::nullopt;
+        return std::make_tuple(r[0]["id"].as<long long>(), r[0]["start_time"].as<std::string>(),
+                               r[0]["end_time"].as<std::string>());
+    });
+    if (!task) return false;
+    const auto& [id, start, end] = *task;
+    process(id, start, end);
+    return true;
+}
 
-        if (task) {
-            auto [id, start, end] = *task;
-            process(id, start, end);
-        } else {
-            cleanup_expired();
-            for (int i = 0; i < 20 && running_; ++i)
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+void Exporter::run() {
+    bool db_ok = true;
+    while (running_) {
+        // Исключение отсюда — std::terminate всего backend'а: раньше любой
+        // рестарт PostgreSQL ронял и запись, и live
+        bool busy = false;
+        try {
+            busy = process_next();
+            if (!busy) cleanup_expired();
+            db_ok = true;
+        } catch (const std::exception& e) {
+            if (db_ok) spdlog::error("exporter: {}", e.what());  // не спамим каждые 2 с
+            db_ok = false;
         }
+        for (int i = 0; !busy && i < 20 && running_; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 }

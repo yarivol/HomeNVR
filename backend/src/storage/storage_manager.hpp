@@ -34,6 +34,7 @@ public:
 
 private:
     void run();
+    void check();  // один цикл проверки
     Stats collect();
     double setting_double(const char* key, double fallback);
     void enforce_limit(const Stats& s);

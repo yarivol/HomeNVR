@@ -17,15 +17,10 @@
 #include "../auth/session.hpp"
 #include "../motion/motion_detector.hpp"
 #include "../recorder/segment_recorder.hpp"
+#include "common.hpp"
 
 namespace api {
 namespace {
-
-crow::response json_error(int code, const std::string& msg) {
-    crow::json::wvalue res;
-    res["error"] = msg;
-    return crow::response(code, res);
-}
 
 // ---------- Валидация значений настроек (H3 аудита) ----------
 // Раньше значения не проверялись: segment_duration_sec=0 → сегмент на каждом
@@ -282,6 +277,8 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetecto
             // админ не может отключить сам себя
             if (v_enabled.has_value() && !*v_enabled && admin->id == id)
                 return json_error(400, "Нельзя отключить самого себя");
+            if (v_role.has_value() && *v_role != "ADMIN" && admin->id == id)
+                return json_error(400, "Нельзя снять права администратора с самого себя");
 
             // argon2-хеширование медленное (by design) — считаем ДО транзакции,
             // чтобы не держать блокировку БД сотни миллисекунд

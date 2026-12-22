@@ -20,6 +20,9 @@ struct AuthUser {
     std::string role;  // "USER" | "ADMIN"
 };
 
+// Токен из cookie "homenvr_session"; пусто — нет или не похож на UUID
+std::string extract_token(const crow::request& req);
+
 // Создаёт сессию, возвращает токен (uuid)
 std::string create_session(db::Database& db, int user_id);
 

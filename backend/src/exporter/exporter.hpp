@@ -4,6 +4,7 @@
 // Статусы: QUEUED → PROCESSING → READY/FAILED → EXPIRED (ТЗ §38).
 // Готовые файлы живут 1 час, затем удаляются.
 #include <atomic>
+#include <functional>
 #include <optional>
 #include <string>
 #include <thread>
@@ -12,6 +13,8 @@
 
 class Exporter {
 public:
+    using EventFn = std::function<void(const std::string& event, const std::string& payload)>;
+
     struct ExportInfo {
         long long id;
         std::string status;
@@ -22,6 +25,7 @@ public:
 
     Exporter(db::Database& db, std::string recordings_path, std::string exports_path);
 
+    void set_event_callback(EventFn fn) { event_fn_ = std::move(fn); }
     void start();
     void stop();
 
@@ -31,6 +35,7 @@ public:
 
 private:
     void run();
+    bool process_next();  // false — очередь пуста
     void process(long long id, const std::string& start_iso, const std::string& end_iso);
     void cleanup_expired();
 
@@ -38,6 +43,7 @@ private:
     std::string recordings_path_;
     std::string exports_path_;
 
+    EventFn event_fn_;
     std::atomic<bool> running_{false};
     std::thread thread_;
 };

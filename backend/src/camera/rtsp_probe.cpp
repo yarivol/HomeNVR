@@ -12,20 +12,18 @@ extern "C" {
 namespace rtsp {
 
 // URL содержит credentials — никогда не логируем его (ТЗ §58)
-bool probe(const std::string& url, int timeout_sec) {
+bool probe(const std::string& url, int timeout_sec, const std::atomic<bool>* keep_running) {
     AVFormatContext* fmt = avformat_alloc_context();
     if (!fmt) return false;
 
     AVDictionary* opts = nullptr;
     av_dict_set(&opts, "rtsp_transport", "tcp", 0);
-    // «stimeout» удалена в FFmpeg 7 — ставим обе (лишняя игнорируется)
     av_dict_set(&opts, "timeout", std::to_string(timeout_sec * 1'000'000).c_str(), 0);
-    av_dict_set(&opts, "stimeout", std::to_string(timeout_sec * 1'000'000).c_str(), 0);
     av_dict_set(&opts, "max_delay", "500000", 0);
 
     // жёсткий потолок всей операции: мёртвое соединение не должно
     // блокировать поток менеджера камеры
-    avx::Interrupt irq;
+    avx::Interrupt irq(keep_running);
     fmt->interrupt_callback = {&avx::Interrupt::check, &irq};
     irq.arm_seconds(timeout_sec + 5);
 
@@ -38,7 +36,7 @@ bool probe(const std::string& url, int timeout_sec) {
                 if (av_read_frame(fmt, pkt) < 0) break;
                 const auto* par = fmt->streams[pkt->stream_index]->codecpar;
                 if (par->codec_type == AVMEDIA_TYPE_VIDEO) {
-                    spdlog::info("rtsp probe ok: {}x{}, codec_id={}",
+                    spdlog::debug("rtsp probe ok: {}x{}, codec_id={}",
                                  par->width, par->height, static_cast<int>(par->codec_id));
                     ok = true;
                 }

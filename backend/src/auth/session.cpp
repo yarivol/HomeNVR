@@ -2,10 +2,9 @@
 
 #include <spdlog/spdlog.h>
 
-namespace auth {
+#include <cctype>
 
-namespace {
-// kSessionTtlSec — в session.hpp (общий для БД и cookie)
+namespace auth {
 
 std::string extract_token(const crow::request& req) {
     const std::string cookie = req.get_header_value("Cookie");
@@ -14,9 +13,16 @@ std::string extract_token(const crow::request& req) {
     if (pos == std::string::npos) return "";
     const auto start = pos + key.size();
     const auto end = cookie.find(';', start);
-    return cookie.substr(start, end == std::string::npos ? end : end - start);
+    const std::string token = cookie.substr(start, end == std::string::npos ? end : end - start);
+
+    // токен — UUID; мусор из cookie не должен доезжать до БД ошибкой каста
+    if (token.size() != 36) return "";
+    for (size_t i = 0; i < token.size(); ++i) {
+        const bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+        if (dash ? token[i] != '-' : !std::isxdigit(static_cast<unsigned char>(token[i]))) return "";
+    }
+    return token;
 }
-}  // namespace
 
 std::string create_session(db::Database& db, int user_id) {
     return db.tx([&](pqxx::work& w) {

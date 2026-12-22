@@ -16,7 +16,7 @@ export default function LoginPage() {
   useEffect(() => {
     fetch("/api/setup/status")
       .then((r) => r.json())
-      .then((s) => !s.completed && router.replace("/setup"))
+      .then((s) => s.completed === false && router.replace("/setup"))
       .catch(() => {});
   }, [router]);
 

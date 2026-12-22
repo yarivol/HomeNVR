@@ -18,6 +18,7 @@ constexpr double kWarnThreshold = 0.8;
 // Гистерезис очистки: чистим до (порог - 5%), а не до фиксированного
 // значения — иначе при пороге < 0.85 очистка вообще не запустится.
 constexpr double kCleanupHysteresis = 0.05;
+constexpr size_t kMaxHlsSessions = 12;
 }  // namespace
 
 StorageManager::StorageManager(db::Database& db, std::string recordings_path, std::string thumbnails_path,
@@ -64,7 +65,8 @@ StorageManager::Stats StorageManager::collect() {
         db_.tx([&](pqxx::work& w) {
             const auto r = w.exec(
                 "SELECT COALESCE(SUM(file_size),0) AS archive, "
-                "       MIN(started_at)::text AS oldest, MAX(started_at)::text AS newest "
+                "  to_char(MIN(started_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS oldest, "
+                "  to_char(MAX(started_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS newest "
                 "FROM recordings");
             s.archive_bytes = r[0]["archive"].as<long long>();
             if (!r[0]["oldest"].is_null()) s.oldest_recording = r[0]["oldest"].as<std::string>();
@@ -149,7 +151,7 @@ void StorageManager::cleanup_old_events() {
         const auto thumbs = db_.tx([](pqxx::work& w) {
             const auto r = w.exec(
                 "DELETE FROM motion_events "
-                "WHERE started_at < (SELECT MIN(started_at) FROM recordings) "
+                "WHERE COALESCE(ended_at, started_at) < (SELECT MIN(started_at) FROM recordings) "
                 "RETURNING thumbnail_path");
             std::vector<std::string> out;
             for (const auto& row : r)
@@ -179,12 +181,20 @@ void StorageManager::cleanup_hls_sessions() {
         if (!fs::exists(hls_path_, ec)) return;
         const auto now = fs::file_time_type::clock::now();
         int removed = 0;
+        std::vector<std::pair<fs::file_time_type, fs::path>> sessions;
         for (const auto& entry : fs::directory_iterator(hls_path_, ec)) {
             std::error_code ec2;
-            if (now - entry.last_write_time(ec2) > std::chrono::hours(2) && !ec2) {
-                fs::remove_all(entry.path(), ec2);
-                if (!ec2) ++removed;
-            }
+            const auto t = entry.last_write_time(ec2);
+            if (!ec2) sessions.emplace_back(t, entry.path());
+        }
+        // сессия — это копия видео: держим только свежие, иначе активное
+        // листание архива за пару часов съедает десятки гигабайт
+        std::sort(sessions.rbegin(), sessions.rend());
+        for (size_t i = 0; i < sessions.size(); ++i) {
+            if (i < kMaxHlsSessions && now - sessions[i].first < std::chrono::hours(2)) continue;
+            std::error_code ec2;
+            fs::remove_all(sessions[i].second, ec2);
+            if (!ec2) ++removed;
         }
         if (removed > 0) spdlog::info("hls cleanup: {} устаревших сессий архива удалено", removed);
     } catch (const std::exception& e) {
@@ -224,37 +234,46 @@ void StorageManager::cleanup_orphan_files() {
 
 void StorageManager::run() {
     while (running_) {
-        const Stats s = collect();
-        ++cycle_count_;
-
-        // I1: протухшие сессии чистятся не только при новом логине
+        // исключение, вышедшее из потока, — это std::terminate всего backend'а
+        // (так он и падал при каждом рестарте PostgreSQL)
         try {
-            db_.tx([](pqxx::work& w) {
-                w.exec("DELETE FROM sessions WHERE expires_at < now()");
-            });
-        } catch (...) {}
-
-        // уведомления storage.warning / storage.critical (ТЗ §41) — один раз на переход
-        const double max_usage = setting_double("max_storage_usage", 0.9);
-        const std::string payload =
-            "{\"percent\":" + std::to_string(static_cast<int>(s.usage_percent * 100)) + "}";
-
-        if (s.usage_percent >= max_usage && !critical_) {
-            critical_ = true;
-            if (event_fn_) event_fn_("storage.critical", payload);
-        } else if (s.usage_percent >= kWarnThreshold && !warned_) {
-            warned_ = true;
-            if (event_fn_) event_fn_("storage.warning", payload);
-        } else if (s.usage_percent < kWarnThreshold) {
-            warned_ = critical_ = false;
+            check();
+        } catch (const std::exception& e) {
+            spdlog::error("storage check failed: {}", e.what());
         }
-
-        enforce_limit(s);
-        cleanup_old_events();
-        cleanup_hls_sessions();
-        if (cycle_count_ % 10 == 0) cleanup_orphan_files();
-
         for (int i = 0; i < kCheckIntervalSec * 10 && running_; ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
+}
+
+void StorageManager::check() {
+    const Stats s = collect();
+    ++cycle_count_;
+
+    // I1: протухшие сессии чистятся не только при новом логине
+    try {
+        db_.tx([](pqxx::work& w) {
+            w.exec("DELETE FROM sessions WHERE expires_at < now()");
+        });
+    } catch (...) {}
+
+    // уведомления storage.warning / storage.critical (ТЗ §41) — один раз на переход
+    const double max_usage = setting_double("max_storage_usage", 0.9);
+    const std::string payload =
+        "{\"percent\":" + std::to_string(static_cast<int>(s.usage_percent * 100)) + "}";
+
+    if (s.usage_percent >= max_usage && !critical_) {
+        critical_ = true;
+        if (event_fn_) event_fn_("storage.critical", payload);
+    } else if (s.usage_percent >= kWarnThreshold && !warned_) {
+        warned_ = true;
+        if (event_fn_) event_fn_("storage.warning", payload);
+    } else if (s.usage_percent < kWarnThreshold) {
+        warned_ = critical_ = false;
+    }
+
+    enforce_limit(s);
+    cleanup_old_events();
+    cleanup_hls_sessions();
+    if (cycle_count_ % 10 == 0) cleanup_orphan_files();
 }

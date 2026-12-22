@@ -23,6 +23,9 @@ namespace {
 constexpr int kReconnectSec = 10;
 constexpr int kAnalysisWidth = 320;    // анализ на уменьшенном кадре (ТЗ §60)
 constexpr int kAnalysisHeight = 180;
+constexpr int kThumbWidth = 480;       // превью события (ТЗ §26)
+constexpr double kBackgroundRate = 0.03;  // доля нового кадра в фоне: фон обновляется за ~5-10 с
+constexpr double kMovingShare = 0.02;     // какая часть силуэта должна меняться, чтобы это было движением
 
 // Зона: прямоугольник в долях кадра (0..1)
 struct Zone {
@@ -145,13 +148,16 @@ void MotionDetector::save_event(double score, double span_sec, double started_ep
     // ВНЕ лямбды другого db.tx (иначе вложенный tx = самодедлок)
     try {
         db_.tx([&](pqxx::work& w) {
-            // привязываем к текущему записываемому сегменту
+            // сегмент, в который попало начало события. +2 с: в режиме «по
+            // движению» запись открывается чуть позже самого движения
             w.exec_params(
                 "INSERT INTO motion_events (camera_id, recording_id, started_at, ended_at, "
                 "duration, motion_score, thumbnail_path) "
                 "VALUES (1, "
-                "  (SELECT id FROM recordings WHERE ended_at IS NULL ORDER BY started_at DESC LIMIT 1), "
-                "  to_timestamp($3), now(), make_interval(secs => $2), $1, $4)",
+                "  (SELECT id FROM recordings WHERE started_at <= to_timestamp($3) + interval '2 seconds' "
+                "     AND COALESCE(ended_at, now()) > to_timestamp($3) ORDER BY started_at DESC LIMIT 1), "
+                "  to_timestamp($3), to_timestamp($3) + make_interval(secs => $2), "
+                "  make_interval(secs => $2), $1, NULLIF($4, ''))",
                 score, span_sec, started_epoch, thumbnail_file);
         });
     } catch (const std::exception& e) {
@@ -173,7 +179,14 @@ void MotionDetector::run() {
             continue;
         }
 
-        if (!detection_session(url)) interruptible_sleep(kReconnectSec);
+        bool ok = false;
+        try {
+            ok = detection_session(url);
+        } catch (const std::exception& e) {  // OpenCV бросает cv::Exception
+            spdlog::error("motion: {}", e.what());
+            if (event_fn_) event_fn_("motion.ended", "{\"score\":0}");
+        }
+        if (!ok) interruptible_sleep(kReconnectSec);
     }
 }
 
@@ -181,17 +194,15 @@ bool MotionDetector::detection_session(const std::string& url) {
     AVFormatContext* in = avformat_alloc_context();
     AVDictionary* opts = nullptr;
     av_dict_set(&opts, "rtsp_transport", "tcp", 0);
-    // «stimeout» удалена в FFmpeg 7 — ставим обе (лишняя игнорируется)
     av_dict_set(&opts, "timeout", "20000000", 0);
-    av_dict_set(&opts, "stimeout", "20000000", 0);
 
-    avx::Interrupt irq;
+    avx::Interrupt irq(&running_, &reload_requested_);
     in->interrupt_callback = {&avx::Interrupt::check, &irq};
     irq.arm_seconds(20);
 
     if (avformat_open_input(&in, url.c_str(), nullptr, &opts) < 0 ||
         avformat_find_stream_info(in, nullptr) < 0) {
-        spdlog::warn("motion: cannot open stream");
+        if (running_ && !reload_requested_) spdlog::warn("motion: cannot open stream");
         av_dict_free(&opts);
         avformat_close_input(&in);
         return false;
@@ -218,21 +229,17 @@ bool MotionDetector::detection_session(const std::string& url) {
         return false;
     }
 
-    SwsContext* sws = sws_getContext(
-        dec->width, dec->height, dec->pix_fmt,
-        kAnalysisWidth, kAnalysisHeight, AV_PIX_FMT_GRAY8,
-        SWS_BILINEAR, nullptr, nullptr, nullptr);
-    if (!sws) {
-        avcodec_free_context(&dec);
-        avformat_close_input(&in);
-        return false;
-    }
+    // Контексты создаются по фактическому кадру: камера может сменить
+    // разрешение на лету, со старым контекстом это чтение чужой памяти
+    SwsContext* sws = nullptr;        // -> серый 320x180 для анализа
+    SwsContext* sws_thumb = nullptr;  // -> цветной кадр для превью
 
     spdlog::info("motion detection running");
 
     // Состояние детектора
     cv::Mat prev_frame;
-    cv::Mat best_frame;             // кадр с максимальным движением для thumbnail
+    cv::Mat background;             // усреднённая сцена без движения (CV_32F)
+    cv::Mat best_frame;             // цветной кадр с максимальным движением (thumbnail)
     bool in_event = false;
     double event_max_score = 0;
     // таймер тишины (steady): по нему событие ЗАКРЫВАЕТСЯ
@@ -261,11 +268,56 @@ bool MotionDetector::detection_session(const std::string& url) {
     AVFrame* frame = av_frame_alloc();
     bool stream_ok = true;
 
+    auto grab_thumb = [&]() {
+        const int w = kThumbWidth;
+        const int h = std::max(2, frame->height * w / std::max(1, frame->width)) & ~1;
+        sws_thumb = sws_getCachedContext(sws_thumb, frame->width, frame->height,
+                                         static_cast<AVPixelFormat>(frame->format), w, h,
+                                         AV_PIX_FMT_BGR24, SWS_BILINEAR, nullptr, nullptr, nullptr);
+        if (!sws_thumb) return;
+        best_frame.create(h, w, CV_8UC3);
+        std::uint8_t* dst[1] = {best_frame.data};
+        const int stride[1] = {static_cast<int>(best_frame.step)};
+        sws_scale(sws_thumb, frame->data, frame->linesize, 0, frame->height, dst, stride);
+    };
+
+    // Конец события: сохранить (если длилось достаточно) и сообщить рекордеру.
+    // motion.ended шлём всегда — по нему останавливается запись «по движению»
+    auto finish_event = [&]() {
+        in_event = false;
+        // фактическая длительность движения (без хвоста тишины)
+        const double span_sec =
+            std::chrono::duration<double>(event_last_motion_wall - event_first_wall).count();
+        // ТЗ §22 «минимальная длительность события» — фильтр коротких срабатываний
+        if (span_sec >= min_event) {
+            std::string thumb_file;
+            const std::string name =
+                "event_" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) +
+                ".jpg";
+            if (!best_frame.empty() &&
+                cv::imwrite((fs::path(thumbnails_path_) / name).generic_string(), best_frame,
+                            {cv::IMWRITE_JPEG_QUALITY, 75}))
+                thumb_file = name;
+            const double started_epoch =
+                std::chrono::duration<double>(event_first_wall.time_since_epoch()).count();
+            save_event(event_max_score, span_sec, started_epoch, thumb_file);
+            spdlog::info("motion ended: длительность {:.1f} с, max score {:.3f}", span_sec,
+                         event_max_score);
+        } else {
+            spdlog::info("motion ended: {:.1f} с < min_event {} — событие не сохранено", span_sec,
+                         min_event);
+        }
+        if (event_fn_)
+            event_fn_("motion.ended", "{\"score\":" + std::to_string(event_max_score) + "}");
+    };
+
     while (running_ && !reload_requested_) {
         irq.arm_seconds(30);
         if (av_read_frame(in, pkt) < 0) {
-            spdlog::warn("motion: stream read error");
-            stream_ok = false;
+            if (running_ && !reload_requested_) {
+                spdlog::warn("motion: stream read error");
+                stream_ok = false;
+            }
             break;
         }
         if (pkt->stream_index != video_idx) {
@@ -294,24 +346,41 @@ bool MotionDetector::detection_session(const std::string& url) {
             cv::Mat gray(kAnalysisHeight, kAnalysisWidth, CV_8UC1);
             auto* dst = gray.data;
             int dst_stride = gray.step;
-            sws_scale(sws, frame->data, frame->linesize, 0, dec->height, &dst, &dst_stride);
+            sws = sws_getCachedContext(sws, frame->width, frame->height,
+                                       static_cast<AVPixelFormat>(frame->format), kAnalysisWidth,
+                                       kAnalysisHeight, AV_PIX_FMT_GRAY8, SWS_BILINEAR, nullptr,
+                                       nullptr, nullptr);
+            if (!sws) continue;
+            sws_scale(sws, frame->data, frame->linesize, 0, frame->height, &dst, &dst_stride);
             cv::GaussianBlur(gray, gray, {5, 5}, 0);
 
             if (prev_frame.empty()) {
                 prev_frame = gray.clone();
+                gray.convertTo(background, CV_32F);
                 continue;
             }
 
-            cv::Mat diff, thresh;
-            cv::absdiff(gray, prev_frame, diff);
-            prev_frame = gray;
+            // Разница с фоном даёт силуэт объекта целиком. Разница соседних
+            // кадров — только узкие полоски по его краям: спокойно идущий
+            // человек не набирал порог площади и не замечался. Она нужна как
+            // второе условие: припаркованная машина или включённый свет от
+            // фона отличаются, но не движутся
+            cv::Mat diff, thresh, moving, background8;
+            background.convertTo(background8, CV_8U);
+            cv::absdiff(gray, background8, diff);
             cv::threshold(diff, thresh, diff_threshold, 255, cv::THRESH_BINARY);
             cv::morphologyEx(thresh, thresh, cv::MORPH_OPEN,
                              cv::getStructuringElement(cv::MORPH_RECT, {3, 3}));
+            cv::absdiff(gray, prev_frame, diff);
+            cv::threshold(diff, moving, diff_threshold, 255, cv::THRESH_BINARY);
+            prev_frame = gray;
+            cv::accumulateWeighted(gray, background, kBackgroundRate);
 
             // зоны ignore — зануляем
-            for (const auto& z : ignore_zones)
+            for (const auto& z : ignore_zones) {
                 cv::rectangle(thresh, z.to_rect(kAnalysisWidth, kAnalysisHeight), 0, cv::FILLED);
+                cv::rectangle(moving, z.to_rect(kAnalysisWidth, kAnalysisHeight), 0, cv::FILLED);
+            }
 
             std::vector<std::vector<cv::Point>> contours;
             cv::findContours(thresh, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
@@ -322,6 +391,7 @@ bool MotionDetector::detection_session(const std::string& url) {
                 const double area = cv::contourArea(c);
                 if (area < min_area) continue;
                 const cv::Rect box = cv::boundingRect(c);
+                if (cv::countNonZero(moving(box)) < area * kMovingShare) continue;
                 // если заданы зоны детекции — контур должен пересекать хотя бы одну
                 if (!detect_zones.empty()) {
                     bool inside = false;
@@ -345,54 +415,20 @@ bool MotionDetector::detection_session(const std::string& url) {
                 event_first_wall = std::chrono::system_clock::now();
                 event_last_motion_wall = event_first_wall;
                 event_max_score = score;
-                best_frame = gray.clone();
+                grab_thumb();
                 if (event_fn_) event_fn_("motion.started", "{}");
                 spdlog::info("motion detected, score {:.3f}", score);
             } else if (in_event) {
                 if (score > event_max_score) {
                     event_max_score = score;
-                    best_frame = gray.clone();
+                    grab_thumb();
                 }
                 if (score <= min_area_ratio * 0.3) {
                     // тишина: закрываем событие, когда она длится >= min_event
                     const double quiet_sec = std::chrono::duration<double>(now - event_start).count();
                     if (quiet_sec >= min_event) {
-                        in_event = false;
                         last_event_end = now;
-
-                        // фактическая длительность движения (без хвоста тишины)
-                        const double span_sec =
-                            std::chrono::duration<double>(event_last_motion_wall -
-                                                          event_first_wall).count();
-                        // ТЗ §22 «минимальная длительность события» — фильтр:
-                        // короткие срабатывания (глит/вспышка) не сохраняем,
-                        // но motion.ended шлём всегда (recorder по нему
-                        // останавливает запись в режиме «по движению»)
-                        if (span_sec >= min_event) {
-                            std::string thumb_file;
-                            const std::string name =
-                                "event_" +
-                                std::to_string(std::chrono::system_clock::now()
-                                                   .time_since_epoch()
-                                                   .count()) +
-                                ".jpg";
-                            if (cv::imwrite((fs::path(thumbnails_path_) / name).generic_string(),
-                                            best_frame, {cv::IMWRITE_JPEG_QUALITY, 70}))
-                                thumb_file = name;
-
-                            const double started_epoch =
-                                std::chrono::duration<double>(
-                                    event_first_wall.time_since_epoch()).count();
-                            save_event(event_max_score, span_sec, started_epoch, thumb_file);
-                            spdlog::info("motion ended: длительность {:.1f} с, max score {:.3f}",
-                                         span_sec, event_max_score);
-                        } else {
-                            spdlog::info("motion ended: {:.1f} с < min_event {} — событие не сохранено",
-                                         span_sec, min_event);
-                        }
-                        if (event_fn_)
-                            event_fn_("motion.ended",
-                                      "{\"score\":" + std::to_string(event_max_score) + "}");
+                        finish_event();
                     }
                 } else {
                     // движение продолжается: обновляем таймер тишины и факт. границу
@@ -406,30 +442,12 @@ bool MotionDetector::detection_session(const std::string& url) {
     // Сессия прервана (reload настроек / обрыв потока) при активном событии —
     // завершаем его штатно, иначе recorder в режиме "по движению" останется
     // в записи навсегда (motion.ended не дойдёт).
-    if (in_event) {
-        const double span_sec =
-            std::chrono::duration<double>(event_last_motion_wall - event_first_wall).count();
-        if (span_sec >= min_event) {
-            std::string thumb_file;
-            const std::string name =
-                "event_" +
-                std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) +
-                ".jpg";
-            if (cv::imwrite((fs::path(thumbnails_path_) / name).generic_string(), best_frame,
-                            {cv::IMWRITE_JPEG_QUALITY, 70}))
-                thumb_file = name;
-            const double started_epoch =
-                std::chrono::duration<double>(event_first_wall.time_since_epoch()).count();
-            save_event(event_max_score, span_sec, started_epoch, thumb_file);
-        }
-        if (event_fn_)
-            event_fn_("motion.ended", "{\"score\":" + std::to_string(event_max_score) + "}");
-        spdlog::info("motion ended by session close, max score {:.3f}", event_max_score);
-    }
+    if (in_event) finish_event();
 
     av_packet_free(&pkt);
     av_frame_free(&frame);
     sws_freeContext(sws);
+    sws_freeContext(sws_thumb);
     avcodec_free_context(&dec);
     avformat_close_input(&in);
     return stream_ok;

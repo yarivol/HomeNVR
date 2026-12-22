@@ -22,6 +22,10 @@ public:
         url_provider_ = std::move(p);
     }
 
+    // true — рекордер прямо сейчас получает видео. Тогда отдельная проверка не
+    // нужна: лишнее RTSP-подключение каждые 30 с дешёвые камеры не любят
+    void set_alive_check(std::function<bool()> fn) { alive_ = std::move(fn); }
+
     void start();
     void stop();
     void reload();  // настройки изменились — переподключиться
@@ -33,10 +37,12 @@ private:
     void run();
     void set_state(CameraState s);
     std::string current_url();
+    // просыпается раньше срока, если рекордер потерял или снова получил поток
     void interruptible_sleep(int seconds);
 
     EventFn event_fn_;
     UrlProvider url_provider_;
+    std::function<bool()> alive_;
 
     std::atomic<CameraState> state_{CameraState::Disconnected};
     std::atomic<bool> running_{false};

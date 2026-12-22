@@ -1,7 +1,7 @@
 #pragma once
 // Сегментный рекордер (ТЗ §17-19): RTSP -> MP4 сегменты по 5 минут (stream copy).
 // Ротация на кейфрейме — каждый сегмент самодостаточен и воспроизводим.
-// Metadata каждого сегмента пишется в таблицу recordings (ТЗ §36).
+// Сам файл сегмента и его metadata — SegmentWriter.
 #include <atomic>
 #include <functional>
 #include <mutex>
@@ -9,6 +9,7 @@
 #include <thread>
 
 #include "../db/database.hpp"
+#include "segment_writer.hpp"
 
 class SegmentRecorder {
 public:
@@ -31,34 +32,39 @@ public:
     // используется в режиме записи "по движению" (ТЗ §18)
     void on_motion_event(const std::string& event);
 
-    // "running" | "stopped" | "error" (ТЗ §50)
+    // "running" | "armed" (ждёт движения) | "stopped" | "error" (ТЗ §50)
     std::string state_str() const;
 
+    // Камера прямо сейчас отдаёт данные (видеопакет был в последние 10 с)
+    bool receiving() const;
+
 private:
+    enum State { kStopped, kRunning, kError, kArmed };
+
     void run();
     // Одна сессия записи: от открытия потока до обрыва. false = ошибка.
-    bool record_session(const std::string& url, int segment_sec);
-    // Сессия в режиме "по движению": буферизация pre-buffer, запись пока есть движение
-    bool record_session_motion(const std::string& url, int segment_sec, int pre_buffer_sec);
+    // by_motion: читаем поток постоянно, держим pre-buffer, пишем пока есть
+    // движение + пауза после него (ТЗ §18, §25)
+    bool record_session(const std::string& url, bool by_motion);
+    bool motion_now(int cooldown_sec) const;
     std::string current_url();
-    int segment_duration();
-    int pre_buffer_sec();
-    int motion_cooldown_sec();
+    int setting_int(const char* key, int fallback);
     std::string recording_mode();
     void interruptible_sleep(int seconds);
+    void emit(const char* event);
 
     db::Database& db_;
-    std::string recordings_path_;
+    SegmentWriter writer_;
 
     EventFn event_fn_;
     UrlProvider url_provider_;
 
-    std::atomic<int> state_{0};  // 0=stopped 1=running 2=error
+    std::atomic<int> state_{kStopped};
     std::atomic<bool> running_{false};
     std::atomic<bool> reload_requested_{false};
     std::atomic<bool> motion_active_{false};
-    std::atomic<std::chrono::steady_clock::time_point> last_motion_end_{
-        std::chrono::steady_clock::time_point::min()};
+    std::atomic<long long> last_motion_end_ms_{0};  // steady-часы, 0 — движения ещё не было
+    std::atomic<long long> last_packet_ms_{0};      // steady-часы, 0 — данных нет
     std::thread thread_;
     std::mutex mutex_;
 };

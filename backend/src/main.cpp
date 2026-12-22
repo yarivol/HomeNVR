@@ -3,18 +3,19 @@
 // Phase 2: камера (ONVIF, RTSP, reconnect) + auth + setup wizard
 // Phase 3: запись (сегменты, stream copy) + хранилище (circular overwrite)
 #include <crow.h>
+#include <curl/curl.h>
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/rotating_file_sink.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 
 #include <chrono>
 #include <cstdio>
-#include <csignal>
 #include <filesystem>
 
 #include "api/routes.hpp"
 #include "auth/session.hpp"
 #include "camera/camera_manager.hpp"
+#include "camera/rtsp_url.hpp"
 #include "common/config.hpp"
 #include "common/crypto.hpp"
 #include "db/database.hpp"
@@ -81,18 +82,11 @@ int main() {
         return 1;
     }
 
-    // H4 аудита — recovery «осиротевших» активных записей: не-gradleful stop
-    // (SIGTERM/SIGKILL/OOM) оставляет recordings с ended_at IS NULL навсегда;
-    // теперь закрываем их при старте (аналогично recovery PROCESSING-экспортов)
+    curl_global_init(CURL_GLOBAL_DEFAULT);  // до старта потоков
+
+    // Записи, не закрытые прошлым запуском (отключение питания, OOM, SIGKILL)
     try {
-        const auto orphans = db.tx([](pqxx::work& w) {
-            return w.exec(
-                "UPDATE recordings SET ended_at = now(), duration = now() - started_at "
-                "WHERE ended_at IS NULL RETURNING id").size();
-        });
-        if (orphans > 0)
-            spdlog::info("recovery: закрыто активных записей, оставшихся с прошлого запуска: {}",
-                         orphans);
+        SegmentWriter::recover_unfinished(db, cfg.recordings_path);
     } catch (const std::exception& e) {
         spdlog::error("recovery of active recordings failed: {}", e.what());
     }
@@ -105,20 +99,26 @@ int main() {
         ws_hub.broadcast(event, payload);
     });
 
-    // Провайдер основного RTSP URL из БД (расшифровка). URL никогда не логируем.
-    auto main_rtsp_url = [&db, &key_hex]() -> std::string {
+    // RTSP URL из БД: расшифровка + логин/пароль камеры, если их нет в самом
+    // адресе. URL никогда не логируем. Пусто — камера не настроена или выключена.
+    auto camera_url = [&db, &key_hex](bool prefer_sub) -> std::string {
         return db.tx([&](pqxx::work& w) -> std::string {
-            const auto r = w.exec(
-                "SELECT p.rtsp_url_encrypted "
+            const auto r = w.exec_params(
+                "SELECT p.rtsp_url_encrypted, c.username, c.password_encrypted "
                 "FROM camera c JOIN camera_profiles p ON p.camera_id = c.id "
-                "WHERE c.id = 1 AND c.enabled AND NOT p.is_substream LIMIT 1");
+                "WHERE c.id = 1 AND c.enabled AND ($1 OR NOT p.is_substream) "
+                "ORDER BY p.is_substream DESC LIMIT 1",
+                prefer_sub);
             if (r.empty()) return "";
-            return crypto::decrypt(r[0]["rtsp_url_encrypted"].as<std::string>(), key_hex);
+            const auto pass = r[0]["password_encrypted"].as<std::string>();
+            return rtsp::with_credentials(
+                crypto::decrypt(r[0]["rtsp_url_encrypted"].as<std::string>(), key_hex),
+                r[0]["username"].as<std::string>(), pass.empty() ? "" : crypto::decrypt(pass, key_hex));
         });
     };
-    cam.set_url_provider(main_rtsp_url);
-    cam.start();
-
+    // запись — основной поток; движение и live — суб-поток, если он есть (ТЗ §73.3)
+    auto main_rtsp_url = [camera_url] { return camera_url(false); };
+    auto sub_rtsp_url = [camera_url] { return camera_url(true); };
     // Рекордер (Phase 3): пишет сегменты по 5 минут, stream copy
     SegmentRecorder recorder(db, cfg.recordings_path);
     recorder.set_event_callback([&ws_hub](const std::string& event, const std::string& payload) {
@@ -126,6 +126,10 @@ int main() {
     });
     recorder.set_url_provider(main_rtsp_url);
     recorder.start();
+
+    cam.set_url_provider(main_rtsp_url);
+    cam.set_alive_check([&recorder] { return recorder.receiving(); });
+    cam.start();
 
     // Хранилище (Phase 3): circular overwrite, предупреждения о заполнении,
     // чистка событий/thumbnails старше архива и устаревших HLS-сессий
@@ -141,27 +145,28 @@ int main() {
         recorder.on_motion_event(event);  // режим записи "по движению" (ТЗ §18)
         ws_hub.broadcast(event, payload);
     });
-    motion.set_url_provider([&db, &key_hex]() -> std::string {
-        return db.tx([&](pqxx::work& w) -> std::string {
-            const auto r = w.exec(
-                "SELECT p.rtsp_url_encrypted FROM camera c "
-                "JOIN camera_profiles p ON p.camera_id = c.id "
-                "WHERE c.id = 1 AND c.enabled "
-                "ORDER BY p.is_substream DESC LIMIT 1");  // сначала суб-поток
-            if (r.empty()) return "";
-            return crypto::decrypt(r[0]["rtsp_url_encrypted"].as<std::string>(), key_hex);
-        });
-    });
+    motion.set_url_provider(sub_rtsp_url);
     motion.start();
 
     // Live HLS (Phase 5): ffmpeg RTSP→HLS под супервизором
     LiveStream live(cfg.live_path);
-    live.set_url_provider(main_rtsp_url);
+    live.set_url_provider(sub_rtsp_url);
+    live.set_camera_alive([&recorder] { return recorder.receiving(); });
     live.start();
 
     // Экспорт MP4 (Phase 5): очередь задач, stream copy
     Exporter exporter(db, cfg.recordings_path, cfg.exports_path);
+    exporter.set_event_callback([&ws_hub](const std::string& event, const std::string& payload) {
+        ws_hub.broadcast(event, payload);
+    });
     exporter.start();
+
+    const std::function<void()> reload_streams = [&] {
+        recorder.reload();
+        cam.reload();
+        motion.reload();
+        live.reload();
+    };
 
     crow::SimpleApp app;
 
@@ -208,8 +213,8 @@ int main() {
 
     // API
     api::register_auth_routes(app, db);
-    api::register_setup_routes(app, db, key_hex, cam, recorder);
-    api::register_camera_routes(app, db, key_hex, cam, recorder, live);
+    api::register_setup_routes(app, db, key_hex, reload_streams);
+    api::register_camera_routes(app, db, key_hex, cam, reload_streams);
     api::register_storage_routes(app, db, storage);
     api::register_events_routes(app, db, cfg.thumbnails_path);
     api::register_stream_routes(app, db, exporter, cfg.live_path, cfg.hls_path,
@@ -218,12 +223,8 @@ int main() {
 
     spdlog::info("listening on port {}", cfg.port);
 
-    // H4: SIGTERM/SIGINT — graceful stop (Crow сам сигналы не обрабатывает:
-    // без этого docker stop убивает процесс без закрытия активного сегмента).
-    // stop() прерывает app.run(), дальше main() корректно останавливает модули
-    static crow::SimpleApp* g_app = &app;
-    std::signal(SIGTERM, [](int) { g_app->stop(); });
-    std::signal(SIGINT, [](int) { g_app->stop(); });
+    // SIGTERM/SIGINT ловит сам Crow: run() возвращается, и модули ниже
+    // останавливаются штатно, закрывая активный сегмент
 
     // M1: 4 воркера — долгие запросы (архивная сессия до 60 c) не должны
     // на 2-ядерной VM (hardware_concurrency = 2) исчерпать пул и «уронить»

@@ -1,26 +1,30 @@
 "use client";
 
 // Мастер первого запуска (ТЗ §73.5):
-// шаг 1 — создать администратора, шаг 2 — камера (опционально), шаг 3 — готово.
+// шаг 1 — администратор, шаг 2 — камера (можно пропустить), шаг 3 — готово.
+import { cameraTestText, type CameraTest } from "@/lib/cameraTest";
+import { apiJson } from "@/lib/api";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+
+const input = "w-full rounded-xl border border-neutral-200 px-4 py-3 outline-none focus:border-neutral-400";
+const btn = "rounded-xl bg-neutral-900 py-3 text-lg text-white active:opacity-80 disabled:opacity-40";
+const btnGhost = "rounded-xl bg-neutral-100 py-3 text-lg active:opacity-80 disabled:opacity-40";
 
 export default function SetupPage() {
   const router = useRouter();
   const [step, setStep] = useState(1);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<"" | "test" | "save">("");
   const [error, setError] = useState("");
+  const [testResult, setTestResult] = useState("");
+  const [doneText, setDoneText] = useState("");
 
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
-
-  const [camName, setCamName] = useState("Камера");
-  const [ip, setIp] = useState("");
-  const [onvifPort, setOnvifPort] = useState("80");
-  const [camUser, setCamUser] = useState("");
-  const [camPass, setCamPass] = useState("");
-  const [rtspUrl, setRtspUrl] = useState("");
-  const [rtspSubUrl, setRtspSubUrl] = useState("");
+  const [password2, setPassword2] = useState("");
+  const [cam, setCam] = useState({
+    name: "Камера", ip: "", onvif_port: "80", username: "", password: "", rtsp_url: "", rtsp_sub_url: "",
+  });
 
   // setup уже завершён? — на главную
   useEffect(() => {
@@ -30,99 +34,131 @@ export default function SetupPage() {
       .catch(() => {});
   }, [router]);
 
-  async function finish(skipCamera: boolean) {
-    setBusy(true);
+  const field = (k: keyof typeof cam) => ({
+    value: cam[k],
+    onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
+      setCam((c) => ({ ...c, [k]: e.target.value }));
+      setTestResult("");
+    },
+  });
+  const camera = { ...cam, ip: cam.ip.trim(), onvif_port: Number(cam.onvif_port) || 80 };
+  const hasCamera = camera.ip !== "" || camera.rtsp_url !== "";
+
+  async function test() {
+    setBusy("test");
     setError("");
+    setTestResult("");
     try {
-      const body: Record<string, unknown> = { username, password };
-      if (!skipCamera && ip) {
-        body.camera = {
-          name: camName,
-          ip,
-          onvif_port: Number(onvifPort) || 80,
-          username: camUser,
-          password: camPass,
-          rtsp_url: rtspUrl,
-          rtsp_sub_url: rtspSubUrl,
-        };
-      }
-      const res = await fetch("/api/setup", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) {
-        const b = await res.json().catch(() => ({}));
-        throw new Error(b.error ?? "Ошибка настройки");
-      }
-      setStep(3);
+      const r = await apiJson<CameraTest>("/api/camera/test", { method: "POST", body: JSON.stringify(camera) });
+      setTestResult(cameraTestText(r));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Ошибка");
+      setError(err instanceof Error ? err.message : "Проверка не удалась");
     } finally {
-      setBusy(false);
+      setBusy("");
     }
   }
 
-  const input =
-    "rounded-xl border border-neutral-200 px-4 py-3 outline-none focus:border-neutral-400";
-  const btn =
-    "rounded-xl bg-neutral-900 py-3 text-lg text-white active:opacity-80 disabled:opacity-40";
-  const btnGhost =
-    "rounded-xl bg-white py-3 text-lg shadow-sm active:opacity-80 disabled:opacity-40";
+  async function finish(withCamera: boolean) {
+    setBusy("save");
+    setError("");
+    try {
+      const r = await apiJson<{ camera_found?: boolean }>("/api/setup", {
+        method: "POST",
+        body: JSON.stringify({ username, password, ...(withCamera ? { camera } : {}) }),
+      });
+      setDoneText(
+        !withCamera
+          ? "Камеру можно добавить позже в настройках."
+          : r.camera_found === false
+            ? "Поток камеры найти не удалось. Проверьте адрес и пароль камеры в настройках или укажите там RTSP URL вручную."
+            : "Камера сохранена, запись начнётся через несколько секунд."
+      );
+      setStep(3);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Ошибка настройки");
+    } finally {
+      setBusy("");
+    }
+  }
 
   return (
     <main className="flex min-h-screen items-center justify-center p-6">
       <div className="animate-page flex w-full max-w-md flex-col gap-4 rounded-3xl bg-white p-8 shadow-sm">
         {step === 1 && (
-          <>
-            <h1 className="text-2xl font-semibold">Добро пожаловать!</h1>
+          <form
+            className="flex flex-col gap-4"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (password !== password2) {
+                setError("Пароли не совпадают");
+                return;
+              }
+              setError("");
+              setStep(2);
+            }}
+          >
+            <h1 className="text-2xl font-semibold">Первый запуск</h1>
             <p className="text-neutral-500">Создайте учётную запись администратора.</p>
-            <input className={input} placeholder="Имя пользователя" value={username}
-              onChange={(e) => setUsername(e.target.value)} />
+            <input className={input} placeholder="Имя пользователя" autoComplete="username" required maxLength={64}
+              value={username} onChange={(e) => setUsername(e.target.value)} />
             <input className={input} type="password" placeholder="Пароль (минимум 8 символов)"
+              autoComplete="new-password" required minLength={8}
               value={password} onChange={(e) => setPassword(e.target.value)} />
-            {error && <p className="text-sm text-red-500">{error}</p>}
-            <button className={btn} disabled={busy || !username || password.length < 8}
-              onClick={() => setStep(2)}>
-              Далее
-            </button>
-          </>
+            <input className={input} type="password" placeholder="Пароль ещё раз"
+              autoComplete="new-password" required
+              value={password2} onChange={(e) => setPassword2(e.target.value)} />
+            {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
+            <button type="submit" className={btn}>Далее</button>
+          </form>
         )}
 
         {step === 2 && (
           <>
             <h1 className="text-2xl font-semibold">Камера</h1>
-            <p className="text-neutral-500">Можно настроить сейчас или позже в настройках.</p>
-            <input className={input} placeholder="Название" value={camName}
-              onChange={(e) => setCamName(e.target.value)} />
-            <input className={input} placeholder="IP-адрес камеры" value={ip}
-              onChange={(e) => setIp(e.target.value)} />
-            <div className="flex gap-3">
-              <input className={input + " w-28"} placeholder="ONVIF порт" value={onvifPort}
-                onChange={(e) => setOnvifPort(e.target.value)} />
-              <input className={input + " flex-1"} placeholder="Логин камеры" value={camUser}
-                onChange={(e) => setCamUser(e.target.value)} />
+            <p className="text-neutral-500">
+              Обычно хватает IP-адреса, логина и пароля камеры: адрес видеопотока найдётся сам.
+            </p>
+            <input className={input} placeholder="Название" {...field("name")} />
+            <input className={input} placeholder="IP-адрес камеры" inputMode="decimal" {...field("ip")} />
+            <input className={input} placeholder="Логин камеры" autoComplete="off" {...field("username")} />
+            <input className={input} type="password" placeholder="Пароль камеры" autoComplete="new-password"
+              {...field("password")} />
+            <details className="rounded-xl bg-neutral-50 p-4">
+              <summary className="cursor-pointer text-neutral-600">Дополнительно</summary>
+              <div className="mt-3 flex flex-col gap-3">
+                <label className="flex flex-col gap-1 text-sm text-neutral-500">
+                  Порт ONVIF
+                  <input className={input} inputMode="numeric" {...field("onvif_port")} />
+                </label>
+                <label className="flex flex-col gap-1 text-sm text-neutral-500">
+                  RTSP URL основного потока
+                  <input className={input} placeholder="rtsp://192.168.1.10:554/stream1" {...field("rtsp_url")} />
+                </label>
+                <label className="flex flex-col gap-1 text-sm text-neutral-500">
+                  RTSP URL второго потока, если он есть
+                  <input className={input} {...field("rtsp_sub_url")} />
+                </label>
+              </div>
+            </details>
+            {testResult && <p role="status" className="text-sm text-neutral-600">{testResult}</p>}
+            {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
+            <button className={btnGhost} disabled={busy !== "" || !hasCamera} onClick={test}>
+              {busy === "test" ? "Проверяем…" : "Проверить подключение"}
+            </button>
+            <button className={btn} disabled={busy !== "" || !hasCamera} onClick={() => finish(true)}>
+              {busy === "save" ? "Сохраняем…" : "Завершить настройку"}
+            </button>
+            <div className="flex justify-between text-neutral-500">
+              <button disabled={busy !== ""} onClick={() => { setError(""); setStep(1); }}>Назад</button>
+              <button disabled={busy !== ""} onClick={() => finish(false)}>Настрою позже</button>
             </div>
-            <input className={input} type="password" placeholder="Пароль камеры" value={camPass}
-              onChange={(e) => setCamPass(e.target.value)} />
-            <input className={input} placeholder="RTSP URL (основной поток)" value={rtspUrl}
-              onChange={(e) => setRtspUrl(e.target.value)} />
-            <input className={input} placeholder="RTSP URL (суб-поток, опционально)" value={rtspSubUrl}
-              onChange={(e) => setRtspSubUrl(e.target.value)} />
-            {error && <p className="text-sm text-red-500">{error}</p>}
-            <button className={btn} disabled={busy} onClick={() => finish(false)}>
-              Завершить настройку
-            </button>
-            <button className={btnGhost} disabled={busy} onClick={() => finish(true)}>
-              Настрою позже
-            </button>
           </>
         )}
 
         {step === 3 && (
           <>
-            <h1 className="text-2xl font-semibold">Готово 🎉</h1>
-            <p className="text-neutral-500">Система настроена. Войдите с новой учётной записью.</p>
+            <h1 className="text-2xl font-semibold">Готово</h1>
+            <p className="text-neutral-500">{doneText} Теперь войдите с новой учётной записью.</p>
             <button className={btn} onClick={() => router.replace("/login")}>
               Перейти ко входу
             </button>

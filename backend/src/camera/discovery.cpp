@@ -1,0 +1,50 @@
+#include "discovery.hpp"
+
+#include "../common/crypto.hpp"
+#include "rtsp_url.hpp"
+
+namespace discovery {
+
+Result find_streams(const std::string& ip, int port, const std::string& user, const std::string& pass) {
+    Result res;
+    if (ip.empty()) return res;
+    OnvifClient onvif(ip, port, user, pass);
+    res.onvif = onvif.get_device_information(res.device);
+    // часть камер не отдаёт device info, но профили отдаёт — пробуем в любом случае
+    if (!onvif.get_profiles(res.profiles)) return res;
+    res.onvif = true;
+
+    auto resolve = [&](const OnvifProfile& p) -> std::optional<Stream> {
+        std::string uri;
+        if (!onvif.get_stream_uri(p.token, uri) || !rtsp::valid_url(uri)) return std::nullopt;
+        return Stream{rtsp::strip_credentials(uri), p.width, p.height};
+    };
+    // запись — самый крупный профиль, движение и live — самый мелкий (ТЗ §73.3)
+    res.main = resolve(res.profiles.front());
+    if (res.profiles.size() > 1) {
+        res.sub = resolve(res.profiles.back());
+        if (res.sub && res.main && res.sub->url == res.main->url) res.sub.reset();
+    }
+    return res;
+}
+
+void save_url(pqxx::work& w, const std::string& key_hex, bool is_sub, const std::string& url,
+              int width, int height) {
+    w.exec_params("DELETE FROM camera_profiles WHERE camera_id=1 AND is_substream=$1", is_sub);
+    if (url.empty()) return;
+    w.exec_params(
+        "INSERT INTO camera_profiles (camera_id, profile_name, is_substream, rtsp_url_encrypted, width, height) "
+        "VALUES (1, $1, $2, $3, NULLIF($4, 0), NULLIF($5, 0))",
+        is_sub ? "sub" : "main", is_sub, crypto::encrypt(url, key_hex), width, height);
+}
+
+void save(pqxx::work& w, const std::string& key_hex, const Result& r) {
+    if (r.main) save_url(w, key_hex, false, r.main->url, r.main->width, r.main->height);
+    if (r.main) save_url(w, key_hex, true, r.sub ? r.sub->url : "", r.sub ? r.sub->width : 0,
+                         r.sub ? r.sub->height : 0);
+    if (r.onvif)
+        w.exec_params("UPDATE camera SET manufacturer=$1, model=$2, updated_at=now() WHERE id=1",
+                      r.device.manufacturer, r.device.model);
+}
+
+}  // namespace discovery

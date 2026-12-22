@@ -59,16 +59,23 @@ std::string CameraManager::current_url() {
 }
 
 void CameraManager::interruptible_sleep(int seconds) {
-    for (int i = 0; i < seconds * 10 && running_ && !reload_requested_; ++i)
+    const bool was_alive = alive_ && alive_();
+    for (int i = 0; i < seconds * 10 && running_ && !reload_requested_; ++i) {
+        if (i % 10 == 9 && alive_ && alive_() != was_alive) return;
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
 }
 
 void CameraManager::run() {
     int backoff = kReconnectBaseSec;
 
     while (running_) {
-        if (reload_requested_.exchange(false)) {
+        // сразу после смены настроек рекордер ещё может дочитывать старый
+        // поток — в этот раз проверяем новый адрес честным подключением
+        const bool reloaded = reload_requested_.exchange(false);
+        if (reloaded) {
             spdlog::info("camera settings changed, reconnecting");
+            backoff = kReconnectBaseSec;
             set_state(CameraState::Disconnected);
         }
 
@@ -80,7 +87,7 @@ void CameraManager::run() {
             continue;
         }
 
-        if (rtsp::probe(url)) {
+        if ((!reloaded && alive_ && alive_()) || rtsp::probe(url, 10, &running_)) {
             backoff = kReconnectBaseSec;
             set_state(CameraState::Connected);
             interruptible_sleep(kCheckIntervalSec);

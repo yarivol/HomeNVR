@@ -21,9 +21,9 @@ constexpr size_t kEncodedLen        = 256;
 
 std::string hash_password(const std::string& password) {
     if (password.size() < 8)
-        throw std::invalid_argument("password too short (min 8 chars)");
+        throw std::invalid_argument("Пароль слишком короткий (минимум 8 символов)");
     if (password.size() > 128)
-        throw std::invalid_argument("password too long (max 128 chars)");
+        throw std::invalid_argument("Пароль слишком длинный (максимум 128 символов)");
 
     unsigned char salt[kSaltLen];
     if (RAND_bytes(salt, kSaltLen) != 1)

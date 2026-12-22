@@ -3,22 +3,27 @@
 // Каждый защищённый endpoint проверяет сессию и роль (ТЗ §67).
 #include <crow.h>
 
+#include <functional>
+
 #include "../camera/camera_manager.hpp"
 #include "../db/database.hpp"
 
 class StorageManager;
 class SegmentRecorder;
-class LiveStream;
 class Exporter;
 class MotionDetector;
 
 namespace api {
 
+// reload_streams — переподключить ВСЕХ потребителей потока камеры (статус,
+// запись, движение, live). Раздельные вызовы забывали детектор: он продолжал
+// читать старый адрес и отключённую камеру.
+
 void register_auth_routes(crow::SimpleApp& app, db::Database& db);
 void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::string& key_hex,
-                           CameraManager& cam, SegmentRecorder& recorder);
+                           const std::function<void()>& reload_streams);
 void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::string& key_hex,
-                            CameraManager& cam, SegmentRecorder& recorder, LiveStream& live);
+                            CameraManager& cam, const std::function<void()>& reload_streams);
 void register_storage_routes(crow::SimpleApp& app, db::Database& db, StorageManager& storage);
 void register_events_routes(crow::SimpleApp& app, db::Database& db,
                             const std::string& thumbnails_path);

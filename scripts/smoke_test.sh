@@ -43,13 +43,14 @@ if [ -n "$PASS" ]; then
   t "GET /api/storage"          200 "$BASE/api/storage"
 
   echo "=== записи и live ==="
-  # backend и frontend оперируют датами в UTC — smoke тоже (иначе тест
-  # ломается в 00:00–03:00 местного времени, когда локальная дата ≠ UTC)
-  TODAY=$(date -u +%F)
-  t "GET /api/recordings?date=today" 200 "$BASE/api/recordings?date=$TODAY"
+  # последние сутки: так тест не зависит от часового пояса и времени запуска
+  NOW=$(date +%s)
+  PERIOD="from=$(( (NOW - 86400) * 1000 ))&to=$(( NOW * 1000 ))"
+  t "GET /api/recordings за сутки" 200 "$BASE/api/recordings?$PERIOD"
   RECS=$(head -c 4000 /tmp/smoke_body)
-  echo "$RECS" | grep -q '"id"' && echo "PASS  записи за сегодня есть" && PASS_COUNT=$((PASS_COUNT+1)) \
-    || { echo "FAIL  записей за сегодня нет"; FAIL_COUNT=$((FAIL_COUNT+1)); }
+  t "GET /api/recordings без периода -> 400" 400 "$BASE/api/recordings"
+  echo "$RECS" | grep -q '"id"' && echo "PASS  записи за сутки есть" && PASS_COUNT=$((PASS_COUNT+1)) \
+    || { echo "FAIL  записей за сутки нет"; FAIL_COUNT=$((FAIL_COUNT+1)); }
   t "GET live playlist"         200 "$BASE/stream/live/index.m3u8"
   grep -q '#EXTM3U' /tmp/smoke_body && { echo "PASS  плейлист валидный m3u8"; PASS_COUNT=$((PASS_COUNT+1)); } \
     || { echo "FAIL  плейлист невалидный"; FAIL_COUNT=$((FAIL_COUNT+1)); }
@@ -58,7 +59,7 @@ if [ -n "$PASS" ]; then
 
   echo "=== события и архив ==="
   t "GET /api/events"           200 "$BASE/api/events"
-  t "GET /api/events?date=today" 200 "$BASE/api/events?date=$TODAY"
+  t "GET /api/events за сутки"  200 "$BASE/api/events?$PERIOD"
   # архивная HLS-сессия по первому закрытому сегменту
   FIRST=$(echo "$RECS" | sed 's/},{/}\n{/g' | grep ended_at | head -1)
   ST=$(echo "$FIRST" | grep -oE '"started_at":"[^"]+' | cut -d'"' -f4)
@@ -67,6 +68,8 @@ if [ -n "$PASS" ]; then
     printf '{"start":"%s","end":"%s"}' "$ST" "$EN" > /tmp/smoke_arc.json
     t "POST /api/archive/session" 200 -X POST "$BASE/api/archive/session" -H 'Content-Type: application/json' -d @/tmp/smoke_arc.json
     ARC_URL=$(grep -oE '"url":"[^"]+' /tmp/smoke_body | cut -d'"' -f4)
+    grep -q '"parts"' /tmp/smoke_body && { echo "PASS  сессия отдаёт привязку ко времени"; PASS_COUNT=$((PASS_COUNT+1)); } \
+      || { echo "FAIL  сессия: нет поля parts"; FAIL_COUNT=$((FAIL_COUNT+1)); }
     [ -n "$ARC_URL" ] && t "GET архивный плейлист" 200 "$BASE$ARC_URL"
     printf '{"start":"%s","end":"%s"}' "$ST" "$EN" > /tmp/smoke_exp.json
     t "POST /api/export"        200 -X POST "$BASE/api/export" -H 'Content-Type: application/json' -d @/tmp/smoke_exp.json
@@ -99,8 +102,8 @@ if [ -n "$PASS" ]; then
   grep -q '"lines"' /tmp/smoke_body && { echo "PASS  логи возвращают JSON со строками"; PASS_COUNT=$((PASS_COUNT+1)); } \
     || { echo "FAIL  логи: нет поля lines"; FAIL_COUNT=$((FAIL_COUNT+1)); }
   t "GET /api/camera/video"     200 "$BASE/api/camera/video"
-  t "PATCH /api/camera/video без ONVIF -> 400" 400 -X PATCH "$BASE/api/camera/video" \
-    -H 'Content-Type: application/json' -d '{"fps":15}'
+  t "PATCH /api/camera/video с мусором -> 400" 400 -X PATCH "$BASE/api/camera/video" \
+    -H 'Content-Type: application/json' -d '{"fps":"много"}'
 fi
 
 rm -f "$COOKIE"

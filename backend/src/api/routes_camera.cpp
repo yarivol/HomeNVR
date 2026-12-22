@@ -8,30 +8,57 @@
 #include <optional>
 
 #include "../auth/session.hpp"
+#include "../camera/discovery.hpp"
 #include "../camera/onvif_client.hpp"
 #include "../camera/rtsp_probe.hpp"
+#include "../camera/rtsp_url.hpp"
 #include "../common/crypto.hpp"
-#include "../recorder/segment_recorder.hpp"
-#include "../stream/live_stream.hpp"
+#include "common.hpp"
 
 namespace api {
 namespace {
 
-crow::response json_error(int code, const std::string& msg) {
-    crow::json::wvalue res;
-    res["error"] = msg;
-    return crow::response(code, res);
+struct Creds {
+    std::string ip, user, pass;
+    int port = 80;
+};
+
+// Реквизиты камеры из БД (пароль расшифровывается только здесь, во frontend не
+// уходит). nullopt = камера вообще не настроена. Пустой ip — не ошибка: ONVIF
+// просто недоступен.
+std::optional<Creds> load_creds(db::Database& db, const std::string& key_hex) {
+    return db.tx([&](pqxx::work& w) -> std::optional<Creds> {
+        const auto r = w.exec("SELECT ip_address, onvif_port, username, password_encrypted FROM camera LIMIT 1");
+        if (r.empty()) return std::nullopt;
+        const auto enc = r[0]["password_encrypted"].as<std::string>();
+        return Creds{r[0]["ip_address"].as<std::string>(), r[0]["username"].as<std::string>(),
+                     enc.empty() ? "" : crypto::decrypt(enc, key_hex), r[0]["onvif_port"].as<int>()};
+    });
 }
 
-// L6: RTSP URL уходит в ffmpeg/libav — только rtsp:// и rtsps://
-bool valid_rtsp_url(const std::string& u) {
-    return u.rfind("rtsp://", 0) == 0 || u.rfind("rtsps://", 0) == 0;
+// Реквизиты из формы; незаполненный пароль — «тот же, что сохранён»
+// (форма его не показывает). Бросает исключение при неверных типах.
+Creds creds_from(const crow::json::rvalue& body, const std::optional<Creds>& saved) {
+    Creds c = saved.value_or(Creds{});
+    if (body.has("ip")) c.ip = body["ip"].s();
+    if (body.has("onvif_port")) c.port = static_cast<int>(body["onvif_port"].i());
+    if (body.has("username")) c.user = body["username"].s();
+    if (body.has("password") && !std::string(body["password"].s()).empty()) c.pass = body["password"].s();
+    return c;
+}
+
+std::string saved_url(db::Database& db, const std::string& key_hex) {
+    return db.tx([&](pqxx::work& w) -> std::string {
+        const auto r = w.exec(
+            "SELECT rtsp_url_encrypted FROM camera_profiles WHERE camera_id=1 AND NOT is_substream LIMIT 1");
+        return r.empty() ? "" : crypto::decrypt(r[0][0].as<std::string>(), key_hex);
+    });
 }
 
 }  // namespace
 
 void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::string& key_hex,
-                            CameraManager& cam, SegmentRecorder& recorder, LiveStream& live) {
+                            CameraManager& cam, const std::function<void()>& reload_streams) {
     // GET /api/camera — настройки без секретов + текущий статус
     CROW_ROUTE(app, "/api/camera")([&db, &cam](const crow::request& req) {
         if (!auth::require_user(req, db)) return json_error(401, "Нет авторизации");
@@ -83,7 +110,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
     // PATCH /api/camera — обновление настроек (ADMIN)
     // body: {name?, ip?, onvif_port?, username?, password?, rtsp_url?, rtsp_sub_url?, enabled?}
     CROW_ROUTE(app, "/api/camera").methods(crow::HTTPMethod::PATCH)(
-        [&db, &key_hex, &cam, &recorder, &live](const crow::request& req) {
+        [&db, &key_hex, &reload_streams](const crow::request& req) {
             if (!auth::require_admin(req, db)) return json_error(403, "Требуются права администратора");
 
             const auto body = crow::json::load(req.body);
@@ -108,9 +135,9 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
             }
             if (v_port.has_value() && (*v_port < 1 || *v_port > 65535))
                 return json_error(400, "Порт должен быть 1–65535");
-            if (v_rtsp.has_value() && !v_rtsp->empty() && !valid_rtsp_url(*v_rtsp))
+            if (v_rtsp.has_value() && !v_rtsp->empty() && !rtsp::valid_url(*v_rtsp))
                 return json_error(400, "RTSP URL должен начинаться с rtsp://");
-            if (v_rtsp_sub.has_value() && !v_rtsp_sub->empty() && !valid_rtsp_url(*v_rtsp_sub))
+            if (v_rtsp_sub.has_value() && !v_rtsp_sub->empty() && !rtsp::valid_url(*v_rtsp_sub))
                 return json_error(400, "RTSP URL должен начинаться с rtsp://");
 
             try {
@@ -132,29 +159,9 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                     if (v_enabled.has_value())
                         w.exec_params("UPDATE camera SET enabled=$1, updated_at=now() WHERE id=1", *v_enabled);
 
-                    struct UrlUpdate { const std::optional<std::string>* val; bool is_sub; };
-                    for (const auto& u : {UrlUpdate{&v_rtsp, false}, UrlUpdate{&v_rtsp_sub, true}}) {
-                        if (!u.val->has_value()) continue;
-                        const std::string& url = **u.val;
-                        if (url.empty()) {
-                            w.exec_params("DELETE FROM camera_profiles WHERE camera_id=1 AND is_substream=$1",
-                                          u.is_sub);
-                        } else {
-                            const auto exists = w.exec_params(
-                                "SELECT id FROM camera_profiles WHERE camera_id=1 AND is_substream=$1", u.is_sub);
-                            if (exists.empty())
-                                w.exec_params(
-                                    "INSERT INTO camera_profiles (camera_id, profile_name, is_substream, rtsp_url_encrypted) "
-                                    "VALUES (1, $1, $2, $3)",
-                                    u.is_sub ? "sub" : "main", u.is_sub,
-                                    crypto::encrypt(url, key_hex));
-                            else
-                                w.exec_params(
-                                    "UPDATE camera_profiles SET rtsp_url_encrypted=$1, updated_at=now() "
-                                    "WHERE camera_id=1 AND is_substream=$2",
-                                    crypto::encrypt(url, key_hex), u.is_sub);
-                        }
-                    }
+                    // пустая строка — удалить поток
+                    if (v_rtsp.has_value()) discovery::save_url(w, key_hex, false, *v_rtsp);
+                    if (v_rtsp_sub.has_value()) discovery::save_url(w, key_hex, true, *v_rtsp_sub);
                 });
             } catch (const std::exception& e) {
                 spdlog::error("PATCH /api/camera failed: {}", e.what());
@@ -173,115 +180,140 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                 }
             spdlog::info("admin: настройки камеры изменены: {}", changed);
 
-            cam.reload();
-            recorder.reload();
-            live.reload();
+            // смена одного лишь названия не должна рвать запись
+            if (v_ip || v_port || v_user || v_pass || v_enabled || v_rtsp || v_rtsp_sub) reload_streams();
             crow::json::wvalue res;
             res["ok"] = true;
             return crow::response(200, res);
         });
 
-    // POST /api/camera/test — проверка соединения БЕЗ сохранения (ADMIN)
-    // body: {ip, onvif_port, username, password, rtsp_url?}
+    // POST /api/camera/test — проверка соединения БЕЗ сохранения (ADMIN, а также
+    // мастер первого запуска, пока пользователей ещё нет — ТЗ §73.5).
+    // body: {ip, onvif_port, username, password?, rtsp_url?}
     CROW_ROUTE(app, "/api/camera/test").methods(crow::HTTPMethod::POST)(
-        [&db](const crow::request& req) {
-            if (!auth::require_admin(req, db)) return json_error(403, "Требуются права администратора");
+        [&db, &key_hex](const crow::request& req) {
+            if (!auth::require_admin(req, db)) {
+                const bool first_run = db.tx([](pqxx::work& w) {
+                    return w.exec("SELECT 1 FROM users LIMIT 1").empty();
+                });
+                if (!first_run) return json_error(403, "Требуются права администратора");
+            }
 
             const auto body = crow::json::load(req.body);
-            if (!body || !body.has("ip"))
-                return json_error(400, "ip required");
-
-            std::string ip, user, pass, rtsp_url;
-            int port = 80;
+            if (!body) return json_error(400, "Некорректный JSON");
+            Creds c;
+            std::string rtsp_url;
             try {
-                ip = body["ip"].s();
-                if (body.has("onvif_port")) port = static_cast<int>(body["onvif_port"].i());
-                if (body.has("username")) user = body["username"].s();
-                if (body.has("password")) pass = body["password"].s();
+                c = creds_from(body, load_creds(db, key_hex));
                 if (body.has("rtsp_url")) rtsp_url = body["rtsp_url"].s();
             } catch (const std::exception&) {
                 return json_error(400, "Неверный тип значения");
             }
+            if (c.ip.empty() && rtsp_url.empty())
+                return json_error(400, "Укажите IP-адрес камеры или RTSP URL");
+            if (!rtsp_url.empty() && !rtsp::valid_url(rtsp_url))
+                return json_error(400, "RTSP URL должен начинаться с rtsp://");
 
             crow::json::wvalue res;
 
-            // 1. ONVIF: device info + профили
-            OnvifClient onvif(ip, port, user, pass);
-            OnvifDeviceInfo info;
-            if (onvif.get_device_information(info)) {
-                res["onvif"]["ok"] = true;
-                res["onvif"]["manufacturer"] = info.manufacturer;
-                res["onvif"]["model"] = info.model;
-                res["onvif"]["firmware"] = info.firmware;
-
-                std::vector<OnvifProfile> profiles;
-                if (onvif.get_profiles(profiles)) {
-                    std::vector<crow::json::wvalue> list;
-                    for (const auto& p : profiles) {
-                        crow::json::wvalue item;
-                        item["name"] = p.name;
-                        item["token"] = p.token;
-                        item["width"] = p.width;
-                        item["height"] = p.height;
-                        list.push_back(std::move(item));
-                    }
-                    res["onvif"]["profiles"] = std::move(list);
+            // 1. ONVIF: сведения об устройстве, профили, адреса потоков
+            const auto found = discovery::find_streams(c.ip, c.port, c.user, c.pass);
+            res["onvif"]["ok"] = found.onvif;
+            if (found.onvif) {
+                res["onvif"]["manufacturer"] = found.device.manufacturer;
+                res["onvif"]["model"] = found.device.model;
+                res["onvif"]["firmware"] = found.device.firmware;
+                std::vector<crow::json::wvalue> list;
+                for (const auto& p : found.profiles) {
+                    crow::json::wvalue item;
+                    item["name"] = p.name;
+                    item["token"] = p.token;
+                    item["width"] = p.width;
+                    item["height"] = p.height;
+                    list.push_back(std::move(item));
                 }
+                res["onvif"]["profiles"] = std::move(list);
+                res["onvif"]["streams_found"] = found.main.has_value();
             } else {
-                res["onvif"]["ok"] = false;
                 res["onvif"]["error"] = "Камера не отвечает по ONVIF";
             }
 
-            // 2. RTSP: пробуем поток, если URL передан
+            // 2. RTSP: указанный адрес, иначе найденный, иначе сохранённый
+            if (rtsp_url.empty() && found.main) rtsp_url = found.main->url;
+            if (rtsp_url.empty()) rtsp_url = saved_url(db, key_hex);
             if (!rtsp_url.empty()) {
-                if (!valid_rtsp_url(rtsp_url))
-                    return json_error(400, "RTSP URL должен начинаться с rtsp://");
-                const bool rtsp_ok = rtsp::probe(rtsp_url);
-                res["rtsp"]["ok"] = rtsp_ok;
-                if (!rtsp_ok)
-                    res["rtsp"]["error"] = "Не удалось подключиться к потоку";
+                const bool ok = rtsp::probe(rtsp::with_credentials(rtsp_url, c.user, c.pass));
+                res["rtsp"]["ok"] = ok;
+                if (!ok) res["rtsp"]["error"] = "Не удалось подключиться к потоку";
             }
+            return crow::response(200, res);
+        });
 
+    // POST /api/camera/autodetect — найти потоки через ONVIF и сохранить (ADMIN).
+    // body: {ip?, onvif_port?, username?, password?}, пустое — из сохранённых
+    CROW_ROUTE(app, "/api/camera/autodetect").methods(crow::HTTPMethod::POST)(
+        [&db, &key_hex, &reload_streams](const crow::request& req) {
+            if (!auth::require_admin(req, db)) return json_error(403, "Требуются права администратора");
+            const auto body = crow::json::load(req.body);
+            if (!body) return json_error(400, "Некорректный JSON");
+            Creds c;
+            try {
+                c = creds_from(body, load_creds(db, key_hex));
+            } catch (const std::exception&) {
+                return json_error(400, "Неверный тип значения");
+            }
+            if (c.ip.empty()) return json_error(400, "Укажите IP-адрес камеры");
+            if (c.port < 1 || c.port > 65535) return json_error(400, "Порт должен быть 1–65535");
+
+            const auto found = discovery::find_streams(c.ip, c.port, c.user, c.pass);
+            if (!found.onvif)
+                return json_error(400, "Камера не отвечает по ONVIF. Проверьте IP, порт, логин и пароль");
+            if (!found.main)
+                return json_error(400, "Камера не отдала адрес потока. Укажите RTSP URL вручную");
+
+            try {
+                db.tx([&](pqxx::work& w) {
+                    w.exec("INSERT INTO camera (id) VALUES (1) ON CONFLICT (id) DO NOTHING");
+                    w.exec_params(
+                        "UPDATE camera SET ip_address=$1, onvif_port=$2, username=$3, password_encrypted=$4, "
+                        "updated_at=now() WHERE id=1",
+                        c.ip, c.port, c.user, crypto::encrypt(c.pass, key_hex));
+                    discovery::save(w, key_hex, found);
+                });
+            } catch (const std::exception& e) {
+                spdlog::error("camera autodetect failed: {}", e.what());
+                return json_error(500, "Внутренняя ошибка сервера");
+            }
+            spdlog::info("admin: потоки камеры найдены через ONVIF");
+            reload_streams();
+
+            crow::json::wvalue res;
+            res["ok"] = true;
+            res["manufacturer"] = found.device.manufacturer;
+            res["model"] = found.device.model;
+            res["main"]["width"] = found.main->width;
+            res["main"]["height"] = found.main->height;
+            res["has_sub"] = found.sub.has_value();
             return crow::response(200, res);
         });
 
     // ---- Видео-настройки камеры через ONVIF (ТЗ §29, §45) ----
 
-    // реквизиты камеры из БД (пароль расшифровывается только здесь, во frontend не уходит)
-    // nullopt = камера вообще не настроена (нет строки). Пустой ip — не ошибка:
-    // ONVIF просто недоступен, GET отвечает 200 {onvif:false} (graceful degradation).
-    auto load_creds = [&db]() -> std::optional<std::tuple<std::string, int, std::string, std::string>> {
-        try {
-            return db.tx([](pqxx::work& w) -> std::optional<std::tuple<std::string, int, std::string, std::string>> {
-                const auto r = w.exec(
-                    "SELECT ip_address, onvif_port, username, password_encrypted FROM camera LIMIT 1");
-                if (r.empty()) return std::nullopt;
-                return std::make_tuple(r[0]["ip_address"].as<std::string>(),
-                                       r[0]["onvif_port"].as<int>(),
-                                       r[0]["username"].as<std::string>(),
-                                       r[0]["password_encrypted"].as<std::string>());
-            });
-        } catch (...) {
-            return std::nullopt;
-        }
-    };
-
     // GET /api/camera/video — текущие параметры + доступные опции (ADMIN)
-    CROW_ROUTE(app, "/api/camera/video")([&db, &key_hex, load_creds](const crow::request& req) {
+    CROW_ROUTE(app, "/api/camera/video")([&db, &key_hex](const crow::request& req) {
         if (!auth::require_admin(req, db)) return json_error(403, "Требуются права администратора");
 
         crow::json::wvalue res;
-        const auto creds = load_creds();
+        const auto creds = load_creds(db, key_hex);
         if (!creds) return json_error(400, "Камера не настроена");
 
-        const auto& [ip, port, user, pass_enc] = *creds;
-        if (ip.empty()) {
+        const auto& c = *creds;
+        if (c.ip.empty()) {
             res["onvif"] = false;
             res["error"] = "ONVIF недоступен — не задан IP-адрес камеры";
             return crow::response(200, res);
         }
-        const std::string pass = pass_enc.empty() ? "" : crypto::decrypt(pass_enc, key_hex);
-        OnvifClient onvif(ip, port, user, pass);
+        OnvifClient onvif(c.ip, c.port, c.user, c.pass);
 
         std::vector<OnvifProfile> profiles;
         VideoEncoderConfig cfg;
@@ -326,7 +358,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
     // PATCH /api/camera/video {width, height, fps, bitrate_kbps} — изменение (ADMIN)
     // ТЗ §29: успех показываем только если камера ФАКТИЧЕСКИ приняла значения.
     CROW_ROUTE(app, "/api/camera/video").methods(crow::HTTPMethod::PATCH)(
-        [&db, &key_hex, load_creds](const crow::request& req) {
+        [&db, &key_hex, &reload_streams](const crow::request& req) {
             if (!auth::require_admin(req, db)) return json_error(403, "Требуются права администратора");
 
             const auto body = crow::json::load(req.body);
@@ -343,14 +375,13 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                 return json_error(400, "Неверный тип значения (width/height/fps/bitrate_kbps)");
             }
 
-            const auto creds = load_creds();
+            const auto creds = load_creds(db, key_hex);
             if (!creds) return json_error(400, "Камера не настроена");
 
-            const auto& [ip, port, user, pass_enc] = *creds;
-            if (ip.empty())
+            const auto& c = *creds;
+            if (c.ip.empty())
                 return json_error(400, "ONVIF недоступен — не задан IP-адрес камеры");
-            const std::string pass = pass_enc.empty() ? "" : crypto::decrypt(pass_enc, key_hex);
-            OnvifClient onvif(ip, port, user, pass);
+            OnvifClient onvif(c.ip, c.port, c.user, c.pass);
 
             std::vector<OnvifProfile> profiles;
             if (!onvif.get_profiles(profiles))
@@ -372,15 +403,15 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
             // валидация по опциям камеры, если она их отдаёт
             VideoEncoderOptions opts;
             if (onvif.get_video_encoder_options(profiles.front().token, cfg.token, opts)) {
-                if (!opts.resolutions.empty()) {
+                if ((v_w || v_h) && !opts.resolutions.empty()) {
                     bool ok = false;
                     for (const auto& [w, h] : opts.resolutions)
                         if (w == new_w && h == new_h) { ok = true; break; }
                     if (!ok) return json_error(400, "Разрешение не поддерживается камерой");
                 }
-                if (opts.fps_max > 0 && (new_fps < opts.fps_min || new_fps > opts.fps_max))
+                if (v_fps && opts.fps_max > 0 && (new_fps < opts.fps_min || new_fps > opts.fps_max))
                     return json_error(400, "FPS вне диапазона камеры");
-                if (opts.bitrate_max > 0 && (new_br < opts.bitrate_min || new_br > opts.bitrate_max))
+                if (v_br && opts.bitrate_max > 0 && (new_br < opts.bitrate_min || new_br > opts.bitrate_max))
                     return json_error(400, "Битрейт вне диапазона камеры");
             }
 
@@ -401,6 +432,8 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
 
             spdlog::info("admin: видео-параметры камеры изменены: {}x{} fps={} bitrate={}",
                          new_w, new_h, new_fps, new_br);
+            // разрешение/частота сменились — всем потребителям нужен новый заголовок потока
+            reload_streams();
             crow::json::wvalue res;
             res["ok"] = true;
             res["config"]["width"] = new_w;

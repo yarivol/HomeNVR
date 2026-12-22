@@ -1,121 +1,266 @@
 "use client";
 
-// Архив (ТЗ §13): выбор даты → сегменты на таймлайне → просмотр (HLS) и скачивание MP4.
+// Архив (ТЗ §13-15): день → шкала времени → просмотр с любого момента и скачивание MP4.
+import DayPicker from "@/components/DayPicker";
 import HlsPlayer from "@/components/HlsPlayer";
+import { PageSkeleton } from "@/components/Skeleton";
+import Timeline, { type Span } from "@/components/Timeline";
 import { apiJson } from "@/lib/api";
+import { downloadRange } from "@/lib/download";
+import { DAY, HOUR, MIN, dayBounds, hms, localDay, timeOfDay } from "@/lib/time";
+import type { MotionEvent, Recording } from "@/lib/types";
 import { useAuth } from "@/lib/useAuth";
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-interface Recording {
-  id: number;
-  started_at: string;
-  ended_at?: string;
-  file_size?: number;
+// Просмотр идёт кусками: backend собирает плейлист из копии видео, готовить
+// сразу сутки долго и дорого. Следующий кусок запрашивается сам
+const CHUNK = 10 * MIN;
+const EVENT_LEAD = 5_000; // с каким запасом до события начинать просмотр
+const REFRESH = 30_000;
+const LIVE_EDGE = 20_000;
+const SPEEDS = [0.5, 1, 2, 4, 8];
+const ZOOMS = [24, 6, 1];
+
+interface Part {
+  at: number; // реальное время, мс
+  offset: number; // секунда плеера
+  duration: number;
+}
+interface Session {
+  url: string;
+  parts: Part[];
+  end: number;
+}
+
+const btn =
+  "transition-soft rounded-lg bg-white px-3 py-2 text-sm shadow-sm active:opacity-70 disabled:opacity-40";
+const chip = (on: boolean) =>
+  "transition-soft rounded-lg px-3 py-2 text-sm active:opacity-70 " +
+  (on ? "bg-neutral-900 text-white" : "bg-white shadow-sm");
+
+const toTimeInput = (ms: number | null) => (ms === null ? "" : hms(ms));
+
+// сплошные отрезки записи: соседние сегменты склеиваем
+function toSpans(recordings: Recording[]): Span[] {
+  const out: Span[] = [];
+  for (const r of recordings) {
+    const from = Date.parse(r.started_at);
+    const to = r.ended_at ? Date.parse(r.ended_at) : Date.now();
+    const last = out[out.length - 1];
+    if (last && from - last.to < 3000) last.to = Math.max(last.to, to);
+    else out.push({ from, to });
+  }
+  return out;
 }
 
 export default function ArchivePage() {
   const { user, loading } = useAuth();
-  const [date, setDate] = useState(() => new Date().toISOString().slice(0, 10));
-  const [recordings, setRecordings] = useState<Recording[]>([]);
-  const [listLoaded, setListLoaded] = useState(false);
-  const [playUrl, setPlayUrl] = useState("");
+  const [day, setDay] = useState("");
+  const [recordings, setRecordings] = useState<Recording[] | null>(null);
+  const [events, setEvents] = useState<MotionEvent[]>([]);
+  const [loadError, setLoadError] = useState("");
+  const [zoom, setZoom] = useState(24);
+  const [viewFrom, setViewFrom] = useState(0);
+  const [session, setSession] = useState<Session | null>(null);
+  const [position, setPosition] = useState<number | null>(null);
   const [preparing, setPreparing] = useState(false);
-  const [exporting, setExporting] = useState(false);
   const [message, setMessage] = useState("");
-  const autoplayRef = useRef(false);
+  const [rate, setRate] = useState(1);
+  const [range, setRange] = useState<{ from: number | null; to: number | null }>({ from: null, to: null });
+  const [exporting, setExporting] = useState(false);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const requestRef = useRef(0); // номер последнего запроса просмотра: поздние ответы отбрасываем
+  const pendingRef = useRef<number | null>(null); // момент события, с которым открыли страницу
 
+  // /archive?at=<ISO> — переход от события. Параметр читаем один раз и убираем
+  // из адреса, иначе он «перебивал» бы выбор другой даты
+  const initRef = useRef(false);
   useEffect(() => {
-    if (!user) return;
-    setPlayUrl("");
-    setListLoaded(false);
-    // переход со страницы событий: /archive?date=YYYY-MM-DD&at=<ISO> —
-    // подсвечиваем дату и сразу играем сегмент с событием (ТЗ: переход к motion event)
-    const q = new URLSearchParams(window.location.search);
-    const qDate = q.get("date");
-    const qAt = q.get("at");
-    if (qAt) sessionStorage.setItem("archive_autoplay", qAt);
-    if (qDate && qDate !== date) {
-      setDate(qDate);
+    if (initRef.current) return;
+    initRef.current = true;
+    const at = Date.parse(new URLSearchParams(window.location.search).get("at") ?? "");
+    if (at) {
+      pendingRef.current = at - EVENT_LEAD;
+      window.history.replaceState(null, "", "/archive");
+      setZoom(1);
+    }
+    setDay(localDay(at ? new Date(at) : new Date()));
+  }, []);
+
+  const bounds = useMemo(() => (day ? dayBounds(day) : null), [day]);
+
+  const load = useCallback(async () => {
+    if (!bounds) return null;
+    const q = `from=${bounds.from}&to=${bounds.to}`;
+    const [r, e] = await Promise.all([
+      apiJson<{ recordings: Recording[] }>(`/api/recordings?${q}`),
+      apiJson<{ events: MotionEvent[] }>(`/api/events?${q}`),
+    ]);
+    return { recordings: r.recordings, events: e.events };
+  }, [bounds]);
+
+  const recorded = useMemo(() => toSpans(recordings ?? []), [recordings]);
+
+  const eventSpans = useMemo(
+    () =>
+      events
+        .map((e) => ({ from: Date.parse(e.started_at), to: Date.parse(e.ended_at ?? e.started_at) + 1 }))
+        .sort((a, b) => a.from - b.from),
+    [events]
+  );
+
+  const play = useCallback(async (from: number, spans: Span[]) => {
+    const span = spans.find((s) => s.to > from + 500);
+    if (!span) {
+      setMessage("Дальше записи нет");
       return;
     }
-    apiJson<{ recordings: Recording[] }>(`/api/recordings?date=${date}`)
-      .then((r) => {
-        setRecordings(r.recordings);
-        setListLoaded(true);
-        const at = sessionStorage.getItem("archive_autoplay");
-        if (at && !autoplayRef.current) {
-          autoplayRef.current = true;
-          sessionStorage.removeItem("archive_autoplay");
-          const t = new Date(at).getTime();
-          // ищем сегмент, содержащий момент события; если он ещё пишется
-          // (ended_at нет) — тоже подходит, проиграем до текущего момента
-          const rec = [...r.recordings].reverse().find(
-            (x) => new Date(x.started_at).getTime() <= t
-          );
-          if (rec) play(rec);
-        }
-      })
-      .catch(() => { setRecordings([]); setListLoaded(true); });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user, date]);
-
-  if (loading || !user) return null;
-
-  async function play(rec: Recording) {
+    const start = Math.max(from, span.from);
+    const end = Math.min(start + CHUNK, Date.now());
+    const request = ++requestRef.current;
     setMessage("");
     setPreparing(true);
+    setPosition(start);
     try {
-      // смотрим выбранный сегмент целиком (ТЗ §73.2 — HLS из сегментов);
-      // активный сегмент (ended_at нет) — до текущего момента
-      const res = await apiJson<{ url: string }>("/api/archive/session", {
+      const res = await apiJson<{ url: string; parts: Part[] }>("/api/archive/session", {
         method: "POST",
-        body: JSON.stringify({
-          start: rec.started_at,
-          end: rec.ended_at ?? new Date().toISOString(),
-        }),
+        body: JSON.stringify({ start: new Date(start).toISOString(), end: new Date(end).toISOString() }),
       });
-      setPlayUrl(res.url);
+      if (request === requestRef.current) setSession({ ...res, end });
     } catch (err) {
-      setMessage(err instanceof Error ? err.message : "Ошибка");
+      if (request === requestRef.current) setMessage(err instanceof Error ? err.message : "Ошибка");
     } finally {
-      setPreparing(false);
+      if (request === requestRef.current) setPreparing(false);
     }
+  }, []);
+
+  useEffect(() => {
+    if (!user || !bounds) return;
+    let alive = true;
+    requestRef.current++;
+    setRecordings(null);
+    setEvents([]);
+    setSession(null);
+    setPosition(null);
+    setPreparing(false);
+    setMessage("");
+    setLoadError("");
+    setRange({ from: null, to: null });
+    const target = pendingRef.current;
+    setViewFrom(target ? Math.floor(target / HOUR) * HOUR : bounds.from);
+
+    const refresh = (first: boolean) =>
+      load()
+        .then((d) => {
+          if (!alive || !d) return;
+          setRecordings(d.recordings);
+          setEvents(d.events);
+          if (first) pendingRef.current = null;
+          if (first && target) {
+            play(target, toSpans(d.recordings));
+          }
+        })
+        .catch((e) => {
+          if (alive && first) setLoadError(e instanceof Error ? e.message : "Ошибка загрузки");
+        });
+    refresh(true);
+    // сегодняшний день растёт на глазах
+    const timer = Date.now() < bounds.to ? setInterval(() => refresh(false), REFRESH) : undefined;
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [user, bounds, load, play]);
+
+  if (loading || !user || !bounds) return <PageSkeleton />;
+
+  const viewTo = zoom === 24 ? bounds.to : viewFrom + zoom * HOUR;
+  const clampView = (from: number, hours: number) =>
+    hours === 24 ? bounds.from : Math.min(Math.max(from, bounds.from), bounds.to - hours * HOUR);
+
+  function changeZoom(hours: number) {
+    const now = Date.now();
+    const center =
+      position ?? (now < bounds!.to ? now : recorded[0]?.from ?? bounds!.from + DAY / 2);
+    // ровные границы, чтобы подписи шкалы были круглыми
+    const from = Math.floor((center - (hours * HOUR) / 2) / (10 * MIN)) * (10 * MIN);
+    setZoom(hours);
+    setViewFrom(clampView(from, hours));
   }
 
-  async function download(rec: Recording) {
+  function follow(ms: number) {
+    setPosition(ms);
+    if (zoom < 24 && ms > viewTo && ms < bounds!.to) setViewFrom(clampView(viewFrom + zoom * HOUR, zoom));
+  }
+
+  function onTime(sec: number) {
+    if (!session || preparing) return;
+    const part = [...session.parts].reverse().find((p) => p.offset <= sec) ?? session.parts[0];
+    if (part) follow(part.at + (sec - part.offset) * 1000);
+  }
+
+  function seek(ms: number) {
+    if (ms > Date.now()) {
+      setMessage("Это время ещё не наступило");
+      return;
+    }
+    // внутри загруженного куска перематываем сразу, без нового запроса
+    const part = session?.parts.find((p) => ms >= p.at && ms < p.at + p.duration * 1000);
+    if (part && videoRef.current && !preparing) {
+      videoRef.current.currentTime = part.offset + (ms - part.at) / 1000;
+      setPosition(ms);
+      setMessage("");
+      return;
+    }
+    play(ms, recorded);
+  }
+
+  // кусок доигран: пока смотрели, запись шла дальше, поэтому список берём свежий
+  async function playNext(from: number) {
+    const fresh = await load().catch(() => null);
+    if (!fresh) return play(from, recorded);
+    setRecordings(fresh.recordings);
+    setEvents(fresh.events);
+    const spans = toSpans(fresh.recordings);
+    // догнали эфир: иначе плеер крутил бы кусочки по паре секунд
+    const last = spans[spans.length - 1];
+    if (last && from >= last.from && last.to - from < LIVE_EDGE) {
+      setMessage("Запись досмотрена до текущего момента");
+      return;
+    }
+    play(from, spans);
+  }
+
+  function jumpEvent(dir: 1 | -1) {
+    const now = position ?? (dir > 0 ? bounds!.from : bounds!.to);
+    // запас учитываем, иначе «следующее» вечно возвращало бы к тому же событию
+    const starts = eventSpans.map((e) => e.from - EVENT_LEAD);
+    const next = dir > 0 ? starts.find((t) => t > now + 1000) : starts.reverse().find((t) => t < now - 3000);
+    if (next === undefined) {
+      setMessage(dir > 0 ? "Дальше событий нет" : "Раньше событий нет");
+      return;
+    }
+    if (zoom < 24 && (next < viewFrom || next > viewTo))
+      setViewFrom(clampView(Math.floor(next / HOUR) * HOUR, zoom));
+    seek(next);
+  }
+
+  async function download() {
+    if (range.from === null || range.to === null) return;
     setExporting(true);
     setMessage("");
     try {
-      const task = await apiJson<{ id: number }>("/api/export", {
-        method: "POST",
-        body: JSON.stringify({
-          start: rec.started_at,
-          end: rec.ended_at ?? new Date().toISOString(),
-        }),
-      });
-      // ждём готовности файла
-      for (let i = 0; i < 60; i++) {
-        await new Promise((r) => setTimeout(r, 2000));
-        const st = await apiJson<{ status: string; download_url?: string }>(
-          `/api/export/${task.id}`
-        );
-        if (st.status === "READY" && st.download_url) {
-          const a = document.createElement("a");
-          a.href = st.download_url;
-          a.download = "";
-          a.click();
-          return;
-        }
-        if (st.status === "FAILED") throw new Error("Не удалось подготовить файл");
-      }
-      throw new Error("Превышено время ожидания");
+      await downloadRange(range.from, range.to);
     } catch (err) {
       setMessage(err instanceof Error ? err.message : "Ошибка");
     } finally {
       setExporting(false);
     }
   }
+
+  const rangeOk = range.from !== null && range.to !== null && range.to > range.from;
+  const selection = rangeOk ? { from: range.from!, to: range.to! } : null;
 
   return (
     <main className="animate-page mx-auto flex min-h-screen w-full max-w-2xl flex-col gap-4 p-4 pb-10">
@@ -124,51 +269,129 @@ export default function ArchivePage() {
         <Link href="/" className="transition-soft text-neutral-500 active:opacity-60">Назад</Link>
       </header>
 
-      <input
-        type="date"
-        value={date}
-        onChange={(e) => setDate(e.target.value)}
-        className="transition-soft rounded-xl border border-neutral-200 bg-white px-4 py-3"
-      />
+      <DayPicker day={day} onChange={setDay} />
 
-      {playUrl && <HlsPlayer src={playUrl} />}
-
-      {message && <p className="animate-fade text-sm text-red-500">{message}</p>}
-
-      {!listLoaded ? (
-        <p className="animate-fade text-neutral-400">Загрузка…</p>
-      ) : recordings.length === 0 ? (
-        <p className="animate-fade text-neutral-400">За этот день записей нет</p>
+      {session ? (
+        <HlsPlayer
+          src={session.url}
+          rate={rate}
+          videoRef={videoRef}
+          onTime={onTime}
+          onEnded={() => playNext(session.end)}
+        />
       ) : (
-        <ul className="flex flex-col gap-2">
-          {recordings.map((r, i) => (
-            <li key={r.id}
-              style={{ animationDelay: `${Math.min(i, 10) * 50}ms` }}
-              className="animate-page card-hover flex items-center justify-between gap-3 rounded-xl bg-white p-3 shadow-sm">
-              <span className="font-medium">
-                {new Date(r.started_at).toLocaleTimeString("ru-RU", {
-                  hour: "2-digit", minute: "2-digit",
-                })}
-              </span>
-              <div className="flex gap-2">
+        <div className="flex aspect-video items-center justify-center rounded-2xl bg-neutral-200 p-6 text-center text-neutral-500">
+          {preparing ? "Готовим видео…" : "Нажмите на шкалу, чтобы посмотреть запись"}
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="mr-auto text-lg font-medium tabular-nums">
+          {position === null ? "--:--:--" : hms(position)}
+          {preparing && session && <span className="ml-2 text-sm font-normal text-neutral-500">Загрузка…</span>}
+        </span>
+        <button className={btn} disabled={position === null} onClick={() => seek(position! - 30_000)}>-30 с</button>
+        <button className={btn} disabled={position === null} onClick={() => seek(position! + 30_000)}>+30 с</button>
+        <select
+          aria-label="Скорость"
+          value={rate}
+          onChange={(e) => setRate(Number(e.target.value))}
+          className="rounded-lg bg-white px-3 py-2 text-sm shadow-sm"
+        >
+          {SPEEDS.map((s) => (
+            <option key={s} value={s}>{s}x</option>
+          ))}
+        </select>
+      </div>
+
+      {message && <p role="status" className="animate-fade text-sm text-red-600">{message}</p>}
+
+      {loadError ? (
+        <p className="text-sm text-red-600">{loadError}</p>
+      ) : recordings === null ? (
+        <div className="skeleton h-[84px] rounded-xl" aria-busy="true" aria-label="Загрузка" />
+      ) : (
+        <Timeline
+          from={zoom === 24 ? bounds.from : viewFrom}
+          to={viewTo}
+          recorded={recorded}
+          events={eventSpans}
+          selection={selection}
+          position={position}
+          onSeek={seek}
+        />
+      )}
+
+      <div className="flex flex-wrap items-center gap-2">
+        {ZOOMS.map((h) => (
+          <button key={h} className={chip(zoom === h)} aria-pressed={zoom === h} onClick={() => changeZoom(h)}>
+            {h} ч
+          </button>
+        ))}
+        {zoom < 24 && (
+          <>
+            <button className={btn} disabled={viewFrom <= bounds.from}
+              onClick={() => setViewFrom(clampView(viewFrom - zoom * HOUR, zoom))}>
+              Левее
+            </button>
+            <button className={btn} disabled={viewTo >= bounds.to}
+              onClick={() => setViewFrom(clampView(viewFrom + zoom * HOUR, zoom))}>
+              Правее
+            </button>
+          </>
+        )}
+      </div>
+
+      {recordings !== null && !loadError && (
+        <p className="text-sm text-neutral-500">
+          {recorded.length === 0
+            ? "За этот день записей нет."
+            : `Серым отмечена запись, жёлтым движение. Событий за день: ${eventSpans.length}.`}
+        </p>
+      )}
+
+      {eventSpans.length > 0 && (
+        <div className="flex gap-2">
+          <button className={btn} onClick={() => jumpEvent(-1)}>Предыдущее событие</button>
+          <button className={btn} onClick={() => jumpEvent(1)}>Следующее событие</button>
+        </div>
+      )}
+
+      {recorded.length > 0 && (
+        <section className="flex flex-col gap-3 rounded-2xl bg-white p-4 shadow-sm">
+          <h2 className="font-medium">Скачать фрагмент</h2>
+          <div className="grid grid-cols-2 gap-3">
+            {(["from", "to"] as const).map((k) => (
+              <div key={k} className="flex flex-col gap-1">
+                <label htmlFor={`range-${k}`} className="text-sm text-neutral-500">
+                  {k === "from" ? "Начало" : "Конец"}
+                </label>
+                <input
+                  id={`range-${k}`}
+                  type="time"
+                  step={1}
+                  value={toTimeInput(range[k])}
+                  onChange={(e) => setRange((r) => ({ ...r, [k]: timeOfDay(day, e.target.value) }))}
+                  className="rounded-xl border border-neutral-200 px-3 py-2"
+                />
                 <button
-                  onClick={() => play(r)}
-                  disabled={preparing}
-                  className="transition-soft rounded-lg bg-neutral-900 px-4 py-2 text-white hover:bg-neutral-700 active:scale-95 active:opacity-80 disabled:opacity-40"
+                  className="self-start text-sm text-neutral-600 underline underline-offset-2 disabled:opacity-40"
+                  disabled={position === null}
+                  onClick={() => setRange((r) => ({ ...r, [k]: Math.floor(position! / 1000) * 1000 }))}
                 >
-                  {preparing ? "Подготовка…" : "Смотреть"}
-                </button>
-                <button
-                  onClick={() => download(r)}
-                  disabled={exporting}
-                  className="transition-soft rounded-lg bg-neutral-100 px-4 py-2 hover:bg-neutral-200 active:scale-95 active:opacity-70 disabled:opacity-40"
-                >
-                  {exporting ? "Подготовка…" : "Скачать"}
+                  Взять текущий момент
                 </button>
               </div>
-            </li>
-          ))}
-        </ul>
+            ))}
+          </div>
+          <button
+            onClick={download}
+            disabled={!rangeOk || exporting}
+            className="transition-soft rounded-xl bg-neutral-900 py-3 text-white hover:bg-neutral-700 active:opacity-80 disabled:opacity-40"
+          >
+            {exporting ? "Готовим файл…" : "Скачать MP4"}
+          </button>
+        </section>
       )}
     </main>
   );

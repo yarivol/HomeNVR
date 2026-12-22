@@ -33,7 +33,9 @@ export function useAuth(): { user: User | null; loading: boolean } {
     (async () => {
       try {
         const setup = await fetch("/api/setup/status").then((r) => r.json());
-        if (!setup.completed) {
+        // именно false: при сбое базы приходит ошибка без этого поля, и
+        // отправлять настроенную систему в мастер установки нельзя
+        if (setup.completed === false) {
           router.replace("/setup");
           return;
         }
@@ -44,7 +46,11 @@ export function useAuth(): { user: User | null; loading: boolean } {
           router.replace("/login");
           return;
         }
-        cachedUser = await res.json();
+        if (!res.ok) throw new Error("auth check failed");
+        const fresh: User = await res.json();
+        // тот же пользователь — тот же объект: иначе фоновая проверка
+        // перезапускает на странице все эффекты, зависящие от user
+        if (JSON.stringify(fresh) !== JSON.stringify(cachedUser)) cachedUser = fresh;
         setUser(cachedUser);
       } catch {
         // сеть упала: разлогиниваем только если сессии нет в кэше,

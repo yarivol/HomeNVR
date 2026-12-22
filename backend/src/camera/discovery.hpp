@@ -1,0 +1,33 @@
+#pragma once
+// Автонастройка камеры (ТЗ §27): по IP/логину/паролю находит через ONVIF
+// адреса основного и дополнительного потоков.
+#include <optional>
+#include <string>
+
+#include "../db/database.hpp"
+#include "onvif_client.hpp"
+
+namespace discovery {
+
+struct Stream {
+    std::string url;  // без логина и пароля
+    int width = 0, height = 0;
+};
+
+struct Result {
+    bool onvif = false;
+    OnvifDeviceInfo device;
+    std::vector<OnvifProfile> profiles;
+    std::optional<Stream> main, sub;
+};
+
+Result find_streams(const std::string& ip, int port, const std::string& user, const std::string& pass);
+
+// Записывает (или удаляет, если url пуст) RTSP-адрес профиля
+void save_url(pqxx::work& w, const std::string& key_hex, bool is_sub, const std::string& url,
+              int width = 0, int height = 0);
+
+// Сохраняет найденные потоки и сведения об устройстве
+void save(pqxx::work& w, const std::string& key_hex, const Result& r);
+
+}  // namespace discovery

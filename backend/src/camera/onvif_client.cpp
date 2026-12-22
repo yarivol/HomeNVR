@@ -6,7 +6,8 @@
 #include <pugixml.hpp>
 #include <spdlog/spdlog.h>
 
-#include <chrono>
+#include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <sstream>
@@ -44,6 +45,8 @@ std::string node_text(pugi::xml_node root, const char* local_name) {
     auto node = find_node(root, local_name);
     return node ? node.text().get() : "";
 }
+
+constexpr const char* kMediaNs = "http://www.onvif.org/ver10/media/wsdl";
 
 size_t curl_write(char* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* out = static_cast<std::string*>(userdata);
@@ -104,7 +107,7 @@ bool OnvifClient::get_profiles(std::vector<OnvifProfile>& out) {
 
     for (auto& profile : find_all(doc, "Profiles")) {
         OnvifProfile p;
-        p.name  = profile.attribute("Name").value();
+        p.name  = node_text(profile, "Name");
         p.token = profile.attribute("token").value();
         if (auto vec = find_node(profile, "VideoEncoderConfiguration"))
             p.vec_token = vec.attribute("token").value();
@@ -114,6 +117,10 @@ bool OnvifClient::get_profiles(std::vector<OnvifProfile>& out) {
         }
         out.push_back(std::move(p));
     }
+    // порядок профилей у камер произвольный — ставим основной (самый крупный) первым
+    std::stable_sort(out.begin(), out.end(), [](const OnvifProfile& a, const OnvifProfile& b) {
+        return a.width * a.height > b.width * b.height;
+    });
     spdlog::info("onvif profiles: {}", out.size());
     return !out.empty();
 }
@@ -175,11 +182,21 @@ bool OnvifClient::get_video_encoder_config(const std::string& profile_token, Vid
             out.bitrate_kbps = find_node(rc, "BitrateLimit").text().as_int();
         }
 
-        // сохраняем сырой XML узла — при Set нужно вернуть ПОЛНУЮ конфигурацию
+        // при Set нужно вернуть ПОЛНУЮ конфигурацию. Готовим сразу элемент
+        // запроса: в ответе это <trt:Configurations>, а Set ждёт
+        // <trt:Configuration>; префиксы (tt: и др.) объявлены на конверте
+        // ответа — без переноса xmlns запрос был бы невалидным XML
         pugi::xml_document tmp;
-        tmp.append_copy(cfg);
+        auto node = tmp.append_copy(cfg);
+        node.set_name("trt:Configuration");
+        for (pugi::xml_node up = cfg; up; up = up.parent())
+            for (const auto& attr : up.attributes())
+                if (std::strncmp(attr.name(), "xmlns", 5) == 0 && !node.attribute(attr.name()))
+                    node.append_attribute(attr.name()).set_value(attr.value());
+        if (!node.attribute("xmlns:trt")) node.append_attribute("xmlns:trt");
+        node.attribute("xmlns:trt").set_value(kMediaNs);
         std::ostringstream oss;
-        tmp.first_child().print(oss, "", pugi::format_raw);
+        node.print(oss, "", pugi::format_raw);
         out.raw_xml = oss.str();
         spdlog::info("onvif video config: {}x{} fps={} bitrate={} kbps ({})",
                      out.width, out.height, out.fps, out.bitrate_kbps, out.encoding);
@@ -248,14 +265,14 @@ bool OnvifClient::set_video_encoder_config(const VideoEncoderConfig& cfg) {
         set_child_int(rc, "FrameRateLimit", cfg.fps);
         set_child_int(rc, "BitrateLimit", cfg.bitrate_kbps);
     }
-    if (cfg.quality > 0) set_child_int(root, "Quality", cfg.quality);
+    // Quality не трогаем: это дробное число, в raw_xml оно уже есть как было
 
     std::ostringstream oss;
     root.print(oss, "", pugi::format_raw);
 
     const std::string body =
         "<trt:SetVideoEncoderConfiguration xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\">"
-        "<trt:Configuration token=\"" + xml_escape(cfg.token) + "\">" + oss.str() + "</trt:Configuration>"
+        + oss.str() +
         "<trt:ForcePersistence>true</trt:ForcePersistence>"
         "</trt:SetVideoEncoderConfiguration>";
 
@@ -290,6 +307,38 @@ bool OnvifClient::resolve_media_url() {
     return true;
 }
 
+// Камеры отвергают запросы, если их часы расходятся с нашими (а у камеры без
+// NTP часы врут почти всегда). Время камеры отдаётся без авторизации.
+void OnvifClient::sync_clock() {
+    if (clock_synced_) return;
+    clock_synced_ = true;
+    const std::string resp = send(device_url_,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"><s:Body>"
+        "<tds:GetSystemDateAndTime xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\"/>"
+        "</s:Body></s:Envelope>");
+    if (resp.empty()) {
+        reachable_ = false;
+        return;
+    }
+    pugi::xml_document doc;
+    if (!doc.load_string(resp.c_str())) return;
+    const auto utc = find_node(doc, "UTCDateTime");
+    if (!utc) return;
+    auto num = [&](const char* name) { return find_node(utc, name).text().as_int(); };
+    std::tm t{};
+    t.tm_year = num("Year") - 1900;
+    t.tm_mon = num("Month") - 1;
+    t.tm_mday = num("Day");
+    t.tm_hour = num("Hour");
+    t.tm_min = num("Minute");
+    t.tm_sec = num("Second");
+    if (t.tm_year < 70) return;
+    clock_offset_ = static_cast<long long>(timegm(&t)) - static_cast<long long>(std::time(nullptr));
+    if (std::llabs(clock_offset_) > 60)
+        spdlog::warn("onvif: часы камеры расходятся с сервером на {} с", clock_offset_);
+}
+
 std::string OnvifClient::build_envelope(const std::string& body) const {
     // WS-Security UsernameToken с PasswordDigest:
     // Digest = Base64( SHA1( nonce + created + password ) )
@@ -297,7 +346,7 @@ std::string OnvifClient::build_envelope(const std::string& body) const {
     RAND_bytes(nonce, sizeof(nonce));
 
     char created[32];
-    const std::time_t now = std::time(nullptr);
+    const std::time_t now = std::time(nullptr) + static_cast<std::time_t>(clock_offset_);
     // gmtime_r — потокобезопасно (OnvifClient создаётся per-request в потоках Crow)
     std::tm tm_buf{};
     std::strftime(created, sizeof(created), "%Y-%m-%dT%H:%M:%SZ", gmtime_r(&now, &tm_buf));
@@ -333,23 +382,41 @@ std::string OnvifClient::build_envelope(const std::string& body) const {
 }
 
 std::string OnvifClient::request(const std::string& url, const std::string& body) {
+    sync_clock();
+    // камера не ответила даже на запрос времени — не ждём таймаут на каждом вызове
+    if (!reachable_) return "";
+    return send(url, build_envelope(body));
+}
+
+std::string OnvifClient::send(const std::string& url, const std::string& envelope) {
     CURL* curl = curl_easy_init();
     if (!curl) return "";
-
-    const std::string envelope = build_envelope(body);
     std::string response;
 
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, envelope.c_str());
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);  // таймауты DNS без SIGALRM — мы многопоточные
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
-
     struct curl_slist* headers = nullptr;
     headers = curl_slist_append(headers, "Content-Type: application/soap+xml; charset=utf-8");
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
 
-    const CURLcode rc = curl_easy_perform(curl);
+    CURLcode rc = curl_easy_perform(curl);
+    long status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    // Часть камер вместо WS-Security требует HTTP Digest. Включаем его только в
+    // ответ на 401: с CURLAUTH_DIGEST curl сначала шлёт POST с пустым телом, и
+    // обычная камера отвечает на него ошибкой разбора XML
+    if (rc == CURLE_OK && status == 401 && !username_.empty()) {
+        response.clear();
+        curl_easy_setopt(curl, CURLOPT_HTTPAUTH, static_cast<long>(CURLAUTH_DIGEST));
+        curl_easy_setopt(curl, CURLOPT_USERNAME, username_.c_str());
+        curl_easy_setopt(curl, CURLOPT_PASSWORD, password_.c_str());
+        rc = curl_easy_perform(curl);
+    }
     if (rc != CURLE_OK) {
         spdlog::warn("onvif request failed: {}", curl_easy_strerror(rc));
         response.clear();

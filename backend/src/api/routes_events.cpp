@@ -7,51 +7,33 @@
 #include <fstream>
 
 #include "../auth/session.hpp"
+#include "common.hpp"
 
 namespace api {
-namespace {
-
-crow::response json_error(int code, const std::string& msg) {
-    crow::json::wvalue res;
-    res["error"] = msg;
-    return crow::response(code, res);
-}
-
-}  // namespace
-
 void register_events_routes(crow::SimpleApp& app, db::Database& db,
                             const std::string& thumbnails_path) {
-    // GET /api/events?date=YYYY-MM-DD — события за день (без date — последние 50)
+    // GET /api/events?from=<мс>&to=<мс> — события за период; ?date=YYYY-MM-DD —
+    // за сутки UTC; без параметров — последние 50
     CROW_ROUTE(app, "/api/events")([&db](const crow::request& req) {
         if (!auth::require_user(req, db)) return json_error(401, "Нет авторизации");
 
+        const auto range = period(req);
         const char* date = req.url_params.get("date");
+        if (!range && date && !valid_date_str(date)) return json_error(400, "Некорректный формат даты");
         try {
             return db.tx([&](pqxx::work& w) {
+                const std::string cols = "SELECT id, " + iso("started_at") + ", " + iso("ended_at") +
+                                         ", motion_score, thumbnail_path FROM motion_events WHERE camera_id=1 ";
                 pqxx::result r;
-                if (date) {
-                    // строгая валидация: формат И реальная дата (L1 аудита —
-                    // мусор раньше падал в PG-касте → 500 вместо 400)
-                    const std::string d = date;
-                    if (d.size() != 10 || d[4] != '-' || d[7] != '-')
-                        return crow::response(400, "Некорректный формат даты");
-                    bool digits_ok = true;
-                    for (int i : {0, 1, 2, 3, 5, 6, 8, 9})
-                        if (d[i] < '0' || d[i] > '9') { digits_ok = false; break; }
-                    if (!digits_ok || std::stoi(d.substr(5, 2)) < 1 || std::stoi(d.substr(5, 2)) > 12 ||
-                        std::stoi(d.substr(8, 2)) < 1 || std::stoi(d.substr(8, 2)) > 31)
-                        return crow::response(400, "Некорректный формат даты");
-                    r = w.exec_params(
-                        "SELECT id, started_at::text, ended_at::text, motion_score, thumbnail_path "
-                        "FROM motion_events WHERE camera_id=1 AND started_at::date = $1::date "
-                        "ORDER BY started_at DESC",
-                        d);
-                } else {
-                    r = w.exec(
-                        "SELECT id, started_at::text, ended_at::text, motion_score, thumbnail_path "
-                        "FROM motion_events WHERE camera_id=1 "
-                        "ORDER BY started_at DESC LIMIT 50");
-                }
+                if (range)
+                    r = w.exec_params(cols + "AND started_at >= to_timestamp($1) AND started_at < to_timestamp($2) "
+                                             "ORDER BY motion_events.started_at DESC",
+                                      range->first, range->second);
+                else if (date)
+                    r = w.exec_params(cols + "AND started_at::date = $1::date ORDER BY motion_events.started_at DESC",
+                                      std::string(date));
+                else
+                    r = w.exec(cols + "ORDER BY motion_events.started_at DESC LIMIT 50");
 
                 std::vector<crow::json::wvalue> list;
                 for (const auto& row : r) {

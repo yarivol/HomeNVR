@@ -28,7 +28,7 @@ struct VideoEncoderConfig {
     int quality = 0;
     int fps = 0;              // FrameRateLimit
     int bitrate_kbps = 0;     // BitrateLimit
-    std::string raw_xml;      // сериализованный узел Configuration (для полного resend при Set)
+    std::string raw_xml;      // готовый элемент <trt:Configuration> для полного resend при Set
 };
 
 // Доступные варианты настроек (GetVideoEncoderConfigurationOptions)
@@ -44,6 +44,7 @@ public:
     OnvifClient(std::string ip, int port, std::string username, std::string password);
 
     bool get_device_information(OnvifDeviceInfo& out);
+    // от самого крупного кадра к самому мелкому: front() — основной поток
     bool get_profiles(std::vector<OnvifProfile>& out);
     bool get_stream_uri(const std::string& profile_token, std::string& out_uri);
 
@@ -57,6 +58,9 @@ public:
 private:
     // SOAP-запрос с WS-Security UsernameToken (PasswordDigest)
     std::string request(const std::string& url, const std::string& body);
+    // HTTP POST готового конверта
+    std::string send(const std::string& url, const std::string& envelope);
+    void sync_clock();
     // URL media-сервиса из GetCapabilities (кэшируется)
     bool resolve_media_url();
     std::string build_envelope(const std::string& body) const;
@@ -67,4 +71,7 @@ private:
     std::string password_;
     std::string device_url_;
     std::string media_url_;
+    long long clock_offset_ = 0;  // часы камеры минус наши, сек
+    bool clock_synced_ = false;
+    bool reachable_ = true;
 };

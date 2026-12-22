@@ -1,13 +1,15 @@
 #include "live_stream.hpp"
 
-#include <signal.h>
+#include <fcntl.h>
 #include <spdlog/spdlog.h>
-#include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <chrono>
 #include <filesystem>
+#include <vector>
+
+#include "../common/process.hpp"
 
 namespace fs = std::filesystem;
 
@@ -21,9 +23,10 @@ void LiveStream::start() {
     spdlog::info("live stream supervisor started");
 }
 
+// Дочерним процессом владеет только поток run(): остановка — через флаг.
+// Раньше stop() тоже трогал pid, и после гонки получался kill(-1, SIGKILL).
 void LiveStream::stop() {
     running_ = false;
-    stop_child();
     if (thread_.joinable()) thread_.join();
 }
 
@@ -34,77 +37,98 @@ std::string LiveStream::current_url() {
     if (!url_provider_) return "";
     try {
         return url_provider_();
-    } catch (...) {
+    } catch (const std::exception& e) {
+        spdlog::error("live url provider failed: {}", e.what());
         return "";
     }
 }
 
-void LiveStream::stop_child() {
-    if (child_ > 0) {
-        kill(child_, SIGTERM);
-        for (int i = 0; i < 20; ++i) {  // до 2 секунд на graceful stop
-            int status = 0;
-            if (waitpid(child_, &status, WNOHANG) > 0) break;
-            usleep(100'000);
-        }
-        kill(child_, SIGKILL);
-        waitpid(child_, nullptr, 0);
-        child_ = -1;
+void LiveStream::interruptible_sleep(int seconds) {
+    for (int i = 0; i < seconds * 10 && running_ && !reload_requested_; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+}
+
+// Без ffmpeg плейлиста быть не должно: иначе плеер вечно крутит последние
+// секунды умершего потока вместо «нет сигнала»
+void LiveStream::clean_output() {
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(live_path_, ec)) {
+        const auto ext = entry.path().extension();
+        std::error_code ec2;
+        if (ext == ".m3u8" || ext == ".ts" || ext == ".tmp") fs::remove(entry.path(), ec2);
     }
 }
 
+double LiveStream::run_ffmpeg(const std::string& url, bool with_audio) {
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC) != 0) return 0;
+    fcntl(fds[0], F_SETFL, O_NONBLOCK);
+
+    // -timeout: замерший RTSP не должен оставлять «живой» процесс с мёртвым
+    // плейлистом. rw_timeout ffmpeg CLI как опцию ввода не принимает.
+    std::vector<std::string> args = {
+        "ffmpeg", "-loglevel", "error", "-rtsp_transport", "tcp",
+        "-timeout", "15000000", "-i", url, "-map", "0:v:0", "-c:v", "copy"};
+    if (with_audio) {
+        // камеры почти всегда отдают G.711 — браузер его в HLS не играет.
+        // Кодирование моно-звука в AAC почти бесплатно по CPU.
+        for (const char* a : {"-map", "0:a:0?", "-c:a", "aac", "-ar", "44100", "-b:a", "64k"})
+            args.emplace_back(a);
+    }
+    // epoch: после перезапуска номера сегментов продолжают расти — иначе плеер
+    // видит «прошлое» и замирает; omit_endlist: поток не считается законченным
+    for (const char* a : {"-f", "hls", "-hls_time", "2", "-hls_list_size", "6",
+                          "-hls_start_number_source", "epoch", "-hls_flags",
+                          "delete_segments+program_date_time+omit_endlist+temp_file"})
+        args.emplace_back(a);
+    args.push_back(live_path_ + "/index.m3u8");
+
+    const auto started = std::chrono::steady_clock::now();
+    const pid_t pid = proc::spawn(args, fds[1]);
+    close(fds[1]);
+    if (pid < 0) {
+        close(fds[0]);
+        return 0;
+    }
+    spdlog::info("live hls started (pid {})", static_cast<int>(pid));
+
+    std::string partial;
+    bool exited = false;
+    while (running_ && !reload_requested_) {
+        int status = 0;
+        const pid_t r = waitpid(pid, &status, WNOHANG);
+        proc::drain_to_log(fds[0], "live ffmpeg", partial);
+        if (r != 0) {
+            exited = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    if (!exited) proc::terminate(pid);
+    close(fds[0]);
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+}
+
 void LiveStream::run() {
+    bool with_audio = true;
     while (running_) {
+        if (reload_requested_.exchange(false)) with_audio = true;  // могла смениться камера
+
         const std::string url = current_url();
         if (url.empty()) {
-            for (int i = 0; i < 50 && running_ && !reload_requested_; ++i)
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            interruptible_sleep(5);
             continue;
         }
 
-        // ffmpeg: RTSP -> HLS (stream copy, минимальная нагрузка).
-        // -timeout: замерший RTSP-обрыв не должен оставлять «живой» процесс
-        // с мёртвым плейлистом (супервизор ждёт только exit).
-        // rw_timeout не ставим: как опция ввода ffmpeg CLI его не принимает
-        const std::string playlist = live_path_ + "/index.m3u8";
-        const std::string rtsp_timeout = "15000000";  // 15 c, мкс
-        child_ = fork();
-        if (child_ == 0) {
-            execlp("ffmpeg", "ffmpeg",
-                   "-loglevel", "warning",
-                   "-rtsp_transport", "tcp",
-                   "-timeout", rtsp_timeout.c_str(),
-                   "-i", url.c_str(),
-                   "-c", "copy",
-                   "-f", "hls",
-                   "-hls_time", "2",
-                   "-hls_list_size", "6",
-                   "-hls_flags", "delete_segments+program_date_time",
-                   playlist.c_str(),
-                   static_cast<char*>(nullptr));
-            _exit(127);  // execlp не удался
-        }
+        clean_output();
+        const double alive_sec = run_ffmpeg(url, with_audio);
+        clean_output();
+        if (!running_ || reload_requested_) continue;
 
-        if (child_ < 0) {
-            spdlog::error("live: fork failed");
-            std::this_thread::sleep_for(std::chrono::seconds(10));
-            continue;
-        }
-        spdlog::info("live hls started (pid {})", static_cast<int>(child_));
-
-        // ждём завершения ffmpeg или команды stop/reload
-        int status = 0;
-        while (running_ && !reload_requested_) {
-            if (waitpid(child_, &status, WNOHANG) > 0) {
-                spdlog::warn("live hls exited (status {}), restarting in 5s", status);
-                child_ = -1;
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        }
-
-        stop_child();
-        if (running_ && !reload_requested_)
-            std::this_thread::sleep_for(std::chrono::seconds(5));
+        // камера жива, а ffmpeg упал сразу — скорее всего не переварил звук:
+        // пробуем без него. Если камера просто недоступна — звук не отключаем.
+        if (alive_sec < 10 && camera_alive_ && camera_alive_()) with_audio = !with_audio;
+        spdlog::warn("live hls exited, restarting in 5s");
+        interruptible_sleep(5);
     }
 }

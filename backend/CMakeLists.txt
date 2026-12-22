@@ -24,6 +24,7 @@ find_library(ARGON2_LIB argon2 REQUIRED)
 pkg_check_modules(AVFORMAT REQUIRED IMPORTED_TARGET libavformat)
 pkg_check_modules(AVCODEC  REQUIRED IMPORTED_TARGET libavcodec)
 pkg_check_modules(AVUTIL   REQUIRED IMPORTED_TARGET libavutil)
+pkg_check_modules(SWRESAMPLE REQUIRED IMPORTED_TARGET libswresample)
 pkg_check_modules(SWSCALE  REQUIRED IMPORTED_TARGET libswscale)
 pkg_check_modules(PUGIXML  REQUIRED IMPORTED_TARGET pugixml)
 find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs videoio)
@@ -63,6 +64,7 @@ target_link_libraries(homenvr-backend PRIVATE
     PkgConfig::AVCODEC
     PkgConfig::AVUTIL
     PkgConfig::SWSCALE
+    PkgConfig::SWRESAMPLE
     PkgConfig::PUGIXML
     ${OpenCV_LIBS}
     ${PQXX_LIB}

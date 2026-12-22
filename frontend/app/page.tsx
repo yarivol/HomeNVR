@@ -2,30 +2,27 @@
 
 // Главная страница (ТЗ §11): live preview, статус камеры, последние события.
 import HlsPlayer from "@/components/HlsPlayer";
+import { PageSkeleton } from "@/components/Skeleton";
 import { apiJson } from "@/lib/api";
+import { hm, localDay } from "@/lib/time";
+import type { CameraInfo, MotionEvent } from "@/lib/types";
 import { useAuth, clearAuthCache } from "@/lib/useAuth";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
-interface CameraInfo {
-  configured: boolean;
-  name?: string;
-  status: string;
+const REFRESH_MS = 30_000;
+
+function cameraStatus(c: CameraInfo): { text: string; color: "green" | "red" | "gray" } {
+  if (!c.configured) return { text: "Камера не настроена", color: "gray" };
+  if (c.enabled === false) return { text: "Камера выключена в настройках", color: "gray" };
+  if (c.status === "connected") return { text: "Подключена", color: "green" };
+  if (c.status === "reconnecting") return { text: "Переподключение…", color: "red" };
+  return { text: "Камера недоступна", color: "red" };
 }
 
-interface MotionEvent {
-  id: number;
-  started_at: string;
-  score?: number;
-  thumbnail?: string;
-}
-
-const STATUS_TEXT: Record<string, string> = {
-  connected: "Подключена",
-  disconnected: "Камера недоступна",
-  reconnecting: "Переподключение…",
-};
+const TEXT_COLOR = { green: "text-green-700", red: "text-red-600", gray: "text-neutral-500" };
+const DOT_COLOR = { green: "animate-pulse-soft bg-green-600", red: "bg-red-600", gray: "bg-neutral-400" };
 
 // Кэш последних данных между SPA-переходами: при возврате на главную
 // показываем их мгновенно (без «прыжка» пустое→полное), затем тихо обновляем.
@@ -45,16 +42,22 @@ export default function HomePage() {
   useEffect(() => {
     if (!user) return;
     firstMountDone = true;
-    apiJson<CameraInfo>("/api/camera")
-      .then((c) => { cachedCamera = c; setCamera(c); })
-      .catch(() => {});
-    apiJson<{ events: MotionEvent[] }>("/api/events")
-      .then((r) => {
-        cachedEvents = r.events.slice(0, 5);
-        setEvents(cachedEvents);
-        setEventsLoaded(true);
-      })
-      .catch(() => setEventsLoaded(true));
+    const loadCamera = () =>
+      apiJson<CameraInfo>("/api/camera")
+        .then((c) => { cachedCamera = c; setCamera(c); })
+        .catch(() => {});
+    const loadEvents = () =>
+      apiJson<{ events: MotionEvent[] }>("/api/events")
+        .then((r) => {
+          cachedEvents = r.events.slice(0, 5);
+          setEvents(cachedEvents);
+        })
+        .catch(() => {})
+        .finally(() => setEventsLoaded(true));
+    loadCamera();
+    loadEvents();
+    // подстраховка на случай, если WebSocket не проходит через чужой прокси
+    const poll = setInterval(loadCamera, REFRESH_MS);
 
     // realtime-обновления через WebSocket (ТЗ §41), с автореконнектом —
     // backend может перезапуститься, соединение надо поднимать заново
@@ -65,20 +68,16 @@ export default function HomePage() {
       if (closed) return;
       const proto = location.protocol === "https:" ? "wss" : "ws";
       ws = new WebSocket(`${proto}://${location.host}/ws`);
+      // пока связи не было, события могли пройти мимо
+      ws.onopen = () => {
+        loadCamera();
+        loadEvents();
+      };
       ws.onmessage = (msg) => {
         try {
           const { event } = JSON.parse(msg.data);
-          if (event.startsWith("camera."))
-            apiJson<CameraInfo>("/api/camera")
-              .then((c) => { cachedCamera = c; setCamera(c); })
-              .catch(() => {});
-          if (event === "motion.ended")
-            apiJson<{ events: MotionEvent[] }>("/api/events")
-              .then((r) => {
-                cachedEvents = r.events.slice(0, 5);
-                setEvents(cachedEvents);
-              })
-              .catch(() => {});
+          if (event.startsWith("camera.")) loadCamera();
+          if (event === "motion.ended") loadEvents();
         } catch {}
       };
       ws.onclose = () => {
@@ -88,18 +87,31 @@ export default function HomePage() {
     connect();
     return () => {
       closed = true;
+      clearInterval(poll);
       if (retry) clearTimeout(retry);
       ws?.close();
     };
   }, [user]);
 
-  if (loading || !user) return null;
+  if (loading || !user) return <PageSkeleton />;
 
   async function logout() {
-    clearAuthCache();
     await apiJson("/api/auth/logout", { method: "POST" }).catch(() => {});
+    clearAuthCache();
+    cachedCamera = null;
+    cachedEvents = [];
     router.replace("/login");
   }
+
+  const status = camera && cameraStatus(camera);
+  const today = localDay();
+  const eventTime = (iso: string) => {
+    const d = new Date(iso);
+    const time = hm(d.getTime());
+    return localDay(d) === today
+      ? time
+      : `${d.toLocaleDateString("ru-RU", { day: "numeric", month: "long" })}, ${time}`;
+  };
 
   return (
     <main className={(animate ? "animate-page " : "") + "mx-auto flex min-h-screen w-full max-w-2xl flex-col gap-6 p-4 pb-10"}>
@@ -110,31 +122,24 @@ export default function HomePage() {
         </button>
       </header>
 
-      <p
-        className={
-          "flex items-center gap-2 text-sm " +
-          (camera?.status === "connected" ? "text-green-600" : "text-red-500")
-        }
-      >
-        <span
-          className={
-            "inline-block h-2 w-2 rounded-full " +
-            (camera?.status === "connected"
-              ? "animate-pulse-soft bg-green-500"
-              : "bg-red-500")
-          }
-        />
-        {STATUS_TEXT[camera?.status ?? ""] ?? camera?.status}
-      </p>
+      {status ? (
+        <p className={`flex items-center gap-2 text-sm ${TEXT_COLOR[status.color]}`}>
+          <span className={`inline-block h-2 w-2 rounded-full ${DOT_COLOR[status.color]}`} />
+          {status.text}
+        </p>
+      ) : (
+        <div className="skeleton h-5 w-32 rounded" />
+      )}
 
-      {camera?.configured && camera.status === "connected" ? (
+      {!camera ? (
+        <div className="skeleton aspect-video rounded-2xl" />
+      ) : camera.configured && camera.enabled !== false && camera.status === "connected" ? (
         <HlsPlayer src="/stream/live/index.m3u8" live />
       ) : (
-        <div className="flex aspect-video items-center justify-center rounded-2xl bg-neutral-200 text-neutral-500">
-          {camera?.configured ? (
-            "Камера недоступна"
-          ) : (
-            "Камера не настроена"
+        <div className="flex aspect-video flex-col items-center justify-center gap-2 rounded-2xl bg-neutral-200 p-6 text-center text-neutral-500">
+          <span>{status?.text}</span>
+          {!camera.configured && user.role === "ADMIN" && (
+            <Link href="/admin" className="text-neutral-900 underline underline-offset-2">Настроить камеру</Link>
           )}
         </div>
       )}
@@ -175,18 +180,18 @@ export default function HomePage() {
             {events.map((e, i) => (
               <li key={e.id}
                 style={animate ? { animationDelay: `${i * 60}ms` } : undefined}
-                className={(animate ? "animate-page " : "") + "card-hover flex items-center gap-3 rounded-xl bg-white p-3 shadow-sm"}>
-                {e.thumbnail && (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img src={e.thumbnail} alt="" className="h-12 w-20 rounded-lg object-cover" />
-                )}
-                <span>
-                  {new Date(e.started_at).toLocaleTimeString("ru-RU", {
-                    hour: "2-digit",
-                    minute: "2-digit",
-                  })}{" "}
-                  Обнаружено движение
-                </span>
+                className={animate ? "animate-page" : ""}>
+                <Link href={`/archive?at=${encodeURIComponent(e.started_at)}`}
+                  className="flex items-center gap-3 rounded-xl bg-white p-3 shadow-sm active:opacity-70">
+                  {e.thumbnail ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={e.thumbnail} alt="" className="h-12 w-20 rounded-lg object-cover" />
+                  ) : (
+                    <div className="h-12 w-20 rounded-lg bg-neutral-200" />
+                  )}
+                  <span className="tabular-nums">{eventTime(e.started_at)}</span>
+                  <span className="text-neutral-500">Обнаружено движение</span>
+                </Link>
               </li>
             ))}
           </ul>

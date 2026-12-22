@@ -1,51 +1,143 @@
 "use client";
 
-// HLS-плеер: нативный HLS в Safari, hls.js в остальных браузерах.
+// HLS-плеер: hls.js (MSE), в Safari на iPhone — нативный HLS.
 import Hls from "hls.js";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
-export default function HlsPlayer({ src, live = false }: { src: string; live?: boolean }) {
-  const videoRef = useRef<HTMLVideoElement>(null);
+const RETRY_MS = 3000;
+const CODEC_ERROR =
+  "Браузер не умеет показывать этот формат видео. Скорее всего, камера пишет в H.265: " +
+  "переключите её на H.264 или откройте страницу в Safari или Edge.";
+
+interface Props {
+  src: string;
+  live?: boolean;
+  controls?: boolean;
+  rate?: number;
+  videoRef?: React.RefObject<HTMLVideoElement | null>;
+  onTime?: (sec: number) => void;
+  onEnded?: () => void;
+}
+
+export default function HlsPlayer({ src, live = false, controls = true, rate = 1, videoRef, onTime, onEnded }: Props) {
+  const ownRef = useRef<HTMLVideoElement>(null);
+  const ref = videoRef ?? ownRef;
+  const [ready, setReady] = useState(false);
+  const [error, setError] = useState("");
+  const [aspect, setAspect] = useState(16 / 9);
 
   useEffect(() => {
-    const video = videoRef.current;
+    const video = ref.current;
     if (!video) return;
+    setReady(false);
+    setError("");
 
-    // Приоритет — hls.js (MSE): некоторые Chromium отвечают "maybe" на
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const later = (fn: () => void) => {
+      clearTimeout(retry);
+      retry = setTimeout(fn, RETRY_MS);
+    };
+    const play = () => video.play().catch(() => {});
+
+    // Приоритет — hls.js: некоторые Chromium отвечают "maybe" на
     // canPlayType(mpegurl), но нативно HLS не играют. Нативный — только fallback.
     if (Hls.isSupported()) {
-      const hls = new Hls(
-        live
-          ? { liveSyncDurationCount: 3, maxLiveSyncPlaybackRate: 1.5 }
-          : {}
-      );
+      const hls = new Hls(live ? { liveSyncDurationCount: 3, maxLiveSyncPlaybackRate: 1.5 } : {});
+      let mediaErrors = 0;
       hls.loadSource(src);
       hls.attachMedia(video);
-      if (live) hls.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
-      // Автовосстановление после фатальных ошибок (ТЗ §57: камера может
-      // отваливаться и возвращаться — плеер не должен требовать F5)
-      hls.on(Hls.Events.ERROR, (_e, data) => {
-        if (!data.fatal) return;
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) hls.startLoad();
-        else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
-        // остальное (например, mux/демукс) — не лечится, остаётся чёрный экран
+      hls.on(Hls.Events.MANIFEST_PARSED, play);
+      hls.on(Hls.Events.FRAG_BUFFERED, () => {
+        mediaErrors = 0;
       });
-      return () => hls.destroy();
+      // Автовосстановление (ТЗ §57): камера может отваливаться и возвращаться,
+      // плеер не должен требовать F5
+      hls.on(Hls.Events.ERROR, (_e, data) => {
+        const d = Hls.ErrorDetails;
+        if (
+          data.details === d.MANIFEST_INCOMPATIBLE_CODECS_ERROR ||
+          data.details === d.BUFFER_ADD_CODEC_ERROR ||
+          data.details === d.BUFFER_INCOMPATIBLE_CODECS_ERROR
+        ) {
+          setError(CODEC_ERROR);
+          hls.stopLoad();
+          return;
+        }
+        if (!data.fatal) return;
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          if (++mediaErrors <= 3) hls.recoverMediaError();
+          else setError("Не удалось воспроизвести видео");
+          return;
+        }
+        // сразу после старта трансляции плейлиста ещё нет (404). startLoad()
+        // без загруженного плейлиста ничего не делает — нужен loadSource
+        if (live) later(() => hls.loadSource(src));
+        else if (data.details === d.MANIFEST_LOAD_ERROR) setError("Запись больше недоступна, выберите время заново");
+        else later(() => hls.startLoad());
+      });
+      return () => {
+        clearTimeout(retry);
+        hls.destroy();
+      };
     }
+
     if (video.canPlayType("application/vnd.apple.mpegurl")) {
-      video.src = src;
-      video.play().catch(() => {});
+      const load = () => {
+        video.src = src;
+        play();
+      };
+      const onError = () => {
+        if (live) later(load);
+        else setError("Не удалось воспроизвести видео");
+      };
+      video.addEventListener("error", onError);
+      load();
+      return () => {
+        clearTimeout(retry);
+        video.removeEventListener("error", onError);
+        video.removeAttribute("src");
+        video.load();
+      };
     }
-  }, [src, live]);
+    setError("Браузер не поддерживает потоковое видео");
+  }, [src, live, ref]);
+
+  // скорость сбрасывается при смене источника — выставляем и по умолчанию
+  useEffect(() => {
+    const video = ref.current;
+    if (!video) return;
+    video.defaultPlaybackRate = rate;
+    video.playbackRate = rate;
+  }, [rate, src, ref]);
 
   return (
-    <video
-      ref={videoRef}
-      controls
-      muted={live}
-      autoPlay={live}
-      playsInline
-      className="w-full rounded-2xl bg-black shadow-sm"
-    />
+    <div className="relative overflow-hidden rounded-2xl bg-black shadow-sm" style={{ aspectRatio: aspect }}>
+      <video
+        ref={ref}
+        controls={controls}
+        muted={live}
+        playsInline
+        className="h-full w-full"
+        onLoadedMetadata={(e) => {
+          const v = e.currentTarget;
+          if (v.videoWidth && v.videoHeight) setAspect(v.videoWidth / v.videoHeight);
+        }}
+        onPlaying={() => setReady(true)}
+        onLoadedData={() => setReady(true)}
+        onTimeUpdate={(e) => onTime?.(e.currentTarget.currentTime)}
+        onEnded={onEnded}
+      />
+      {error ? (
+        <p className="absolute inset-0 flex items-center justify-center bg-neutral-900 p-6 text-center text-sm text-neutral-200">
+          {error}
+        </p>
+      ) : (
+        !ready && (
+          <p className="pointer-events-none absolute inset-0 flex items-center justify-center text-sm text-neutral-400">
+            <span className="animate-pulse-soft">Подключение к видео…</span>
+          </p>
+        )
+      )}
+    </div>
   );
 }

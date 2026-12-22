@@ -10,6 +10,7 @@
 
 #include "../auth/password_hash.hpp"
 #include "../auth/session.hpp"
+#include "common.hpp"
 
 namespace api {
 namespace {
@@ -66,12 +67,6 @@ void register_fail(const std::string& ip) {
 void clear_fails(const std::string& ip) {
     std::lock_guard lock(g_limiter_mutex);
     g_attempts.erase(ip);
-}
-
-crow::response json_error(int code, const std::string& msg) {
-    crow::json::wvalue res;
-    res["error"] = msg;
-    return crow::response(code, res);
 }
 
 }  // namespace
@@ -134,13 +129,7 @@ void register_auth_routes(crow::SimpleApp& app, db::Database& db) {
 
     // POST /api/auth/logout
     CROW_ROUTE(app, "/api/auth/logout").methods(crow::HTTPMethod::POST)([&db](const crow::request& req) {
-        const std::string cookie = req.get_header_value("Cookie");
-        const std::string key = "homenvr_session=";
-        if (const auto pos = cookie.find(key); pos != std::string::npos) {
-            const auto start = pos + key.size();
-            const auto end = cookie.find(';', start);
-            auth::destroy_session(db, cookie.substr(start, end == std::string::npos ? end : end - start));
-        }
+        auth::destroy_session(db, auth::extract_token(req));
         crow::json::wvalue res;
         res["ok"] = true;
         crow::response resp(200, res);

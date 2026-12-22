@@ -1,0 +1,50 @@
+#pragma once
+// Общие мелочи API: ответ с ошибкой, время в JSON, период из query-параметров.
+#include <crow.h>
+
+#include <cstdlib>
+#include <optional>
+#include <string>
+#include <utility>
+
+namespace api {
+
+inline crow::response json_error(int code, const std::string& msg) {
+    crow::json::wvalue res;
+    res["error"] = msg;
+    return crow::response(code, res);
+}
+
+// timestamptz -> ISO 8601 UTC. Формат ::text ("2026-09-30 18:30:00+00")
+// понимает только Chrome, в Safari new Date() даёт Invalid Date.
+inline std::string iso(const std::string& column) {
+    return "to_char(" + column + " AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS " + column;
+}
+
+// ?from=<мс>&to=<мс>: границы дня считает браузер в своём часовом поясе
+inline std::optional<std::pair<double, double>> period(const crow::request& req) {
+    const char* from = req.url_params.get("from");
+    const char* to = req.url_params.get("to");
+    if (!from || !to) return std::nullopt;
+    char *e1 = nullptr, *e2 = nullptr;
+    const long long a = std::strtoll(from, &e1, 10), b = std::strtoll(to, &e2, 10);
+    // границы: 2000–2100 год, не больше 32 дней за раз
+    if (*e1 || *e2 || a < 946684800000LL || b > 4102444800000LL || b <= a ||
+        b - a > 32LL * 86400000)
+        return std::nullopt;
+    return std::make_pair(a / 1000.0, b / 1000.0);
+}
+
+// строгая проверка «ГГГГ-ММ-ДД»: мусор иначе падает в касте PostgreSQL → 500
+inline bool valid_date_str(const std::string& d) {
+    if (d.size() != 10 || d[4] != '-' || d[7] != '-') return false;
+    for (int i : {0, 1, 2, 3, 5, 6, 8, 9})
+        if (d[i] < '0' || d[i] > '9') return false;
+    const int y = std::stoi(d.substr(0, 4)), m = std::stoi(d.substr(5, 2)), day = std::stoi(d.substr(8, 2));
+    if (y < 2000 || m < 1 || m > 12 || day < 1) return false;
+    static const int mdays[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const bool leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    return day <= (m == 2 && leap ? 29 : mdays[m - 1]);
+}
+
+}  // namespace api
