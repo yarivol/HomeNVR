@@ -94,7 +94,7 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
 }
 
 export default function AdminPage() {
-  const { user, loading } = useAuth();
+  const { user, loading, offline } = useAuth();
   const router = useRouter();
   const [tab, setTab] = useState<Tab>("camera");
 
@@ -102,7 +102,7 @@ export default function AdminPage() {
     if (!loading && user && user.role !== "ADMIN") router.replace("/");
   }, [user, loading, router]);
 
-  if (loading || !user || user.role !== "ADMIN") return <PageSkeleton />;
+  if (loading || !user || user.role !== "ADMIN") return <PageSkeleton offline={offline} />;
 
   return (
     <main className="mx-auto flex min-h-screen w-full max-w-2xl flex-col gap-4 p-4 pb-10">

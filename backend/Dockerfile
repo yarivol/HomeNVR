@@ -24,6 +24,13 @@ COPY . .
 RUN cmake -B build -DCMAKE_BUILD_TYPE=Release \
     && cmake --build build -j2
 
+# --- Модульные тесты: docker build --target test . ---
+# обычная сборка этот этап пропускает
+FROM build AS test
+RUN cmake -B build -DHOMENVR_TESTS=ON \
+    && cmake --build build -j2 --target unit-tests \
+    && build/unit-tests
+
 # --- Запуск ---
 FROM debian:13
 

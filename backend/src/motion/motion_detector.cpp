@@ -1,6 +1,5 @@
 #include "motion_detector.hpp"
 
-#include <nlohmann/json.hpp>
 #include <opencv2/opencv.hpp>
 #include <spdlog/spdlog.h>
 
@@ -9,6 +8,7 @@
 #include <filesystem>
 
 #include "../camera/av_utils.hpp"
+#include "motion_analyzer.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -21,33 +21,8 @@ namespace fs = std::filesystem;
 
 namespace {
 constexpr int kReconnectSec = 10;
-constexpr int kAnalysisWidth = 320;    // анализ на уменьшенном кадре (ТЗ §60)
-constexpr int kAnalysisHeight = 180;
 constexpr int kThumbWidth = 480;       // превью события (ТЗ §26)
-constexpr double kBackgroundRate = 0.03;  // доля нового кадра в фоне: фон обновляется за ~5-10 с
-constexpr double kMovingShare = 0.02;     // какая часть силуэта должна меняться, чтобы это было движением
-
-// Зона: прямоугольник в долях кадра (0..1)
-struct Zone {
-    double x, y, w, h;
-    cv::Rect to_rect(int frame_w, int frame_h) const {
-        return {static_cast<int>(x * frame_w), static_cast<int>(y * frame_h),
-                static_cast<int>(w * frame_w), static_cast<int>(h * frame_h)};
-    }
-};
-
-std::vector<Zone> parse_zones(const std::string& json) {
-    std::vector<Zone> out;
-    try {
-        for (const auto& z : nlohmann::json::parse(json)) {
-            out.push_back({z.value("x", 0.0), z.value("y", 0.0),
-                           z.value("w", 1.0), z.value("h", 1.0)});
-        }
-    } catch (...) {
-        // битая настройка — игнорируем, работаем без зон
-    }
-    return out;
-}
+constexpr size_t kMaxPending = 1000;    // событий в памяти, пока БД недоступна
 }  // namespace
 
 MotionDetector::MotionDetector(db::Database& db, std::string thumbnails_path)
@@ -84,50 +59,25 @@ bool MotionDetector::enabled() {
     }
 }
 
-double MotionDetector::sensitivity() {
+// При сбое БД остаются прежние значения: сбросив зоны на пустые, детектор
+// начал бы реагировать на область, которую просили не трогать
+void MotionDetector::load_settings() {
     try {
-        return db_.tx([](pqxx::work& w) {
-            return std::stod(w.exec(
-                "SELECT value::text FROM system_settings WHERE key='motion_sensitivity'")[0][0]
-                                 .as<std::string>());
+        settings_ = db_.tx([&](pqxx::work& w) {
+            Settings s = settings_;
+            for (const auto& row :
+                 w.exec("SELECT key, value::text FROM system_settings WHERE key LIKE 'motion\\_%'")) {
+                const auto key = row[0].as<std::string>(), value = row[1].as<std::string>();
+                if (key == "motion_sensitivity") s.sensitivity = std::stod(value);
+                else if (key == "motion_min_event_sec") s.min_event_sec = std::stoi(value);
+                else if (key == "motion_cooldown_sec") s.cooldown_sec = std::stoi(value);
+                else if (key == "motion_zones_detect") s.zones_detect = value;
+                else if (key == "motion_zones_ignore") s.zones_ignore = value;
+            }
+            return s;
         });
-    } catch (...) {
-        return 0.5;
-    }
-}
-
-int MotionDetector::min_event_sec() {
-    try {
-        return db_.tx([](pqxx::work& w) {
-            return std::stoi(w.exec(
-                "SELECT value::text FROM system_settings WHERE key='motion_min_event_sec'")[0][0]
-                                 .as<std::string>());
-        });
-    } catch (...) {
-        return 3;
-    }
-}
-
-int MotionDetector::cooldown_sec() {
-    try {
-        return db_.tx([](pqxx::work& w) {
-            return std::stoi(w.exec(
-                "SELECT value::text FROM system_settings WHERE key='motion_cooldown_sec'")[0][0]
-                                 .as<std::string>());
-        });
-    } catch (...) {
-        return 10;
-    }
-}
-
-std::string MotionDetector::zones_json(const char* key) {
-    try {
-        return db_.tx([&](pqxx::work& w) {
-            const auto r = w.exec_params("SELECT value::text FROM system_settings WHERE key=$1", key);
-            return r.empty() ? std::string("[]") : r[0][0].as<std::string>();
-        });
-    } catch (...) {
-        return "[]";
+    } catch (const std::exception& e) {
+        spdlog::warn("motion: настройки не прочитаны, работаем с прежними: {}", e.what());
     }
 }
 
@@ -142,10 +92,8 @@ std::string MotionDetector::current_url() {
     }
 }
 
-void MotionDetector::save_event(double score, double span_sec, double started_epoch,
-                                const std::string& thumbnail_file) {
-    // ВАЖНО: эта функция — единственная точка записи события; она вызывается
-    // ВНЕ лямбды другого db.tx (иначе вложенный tx = самодедлок)
+bool MotionDetector::save_event(const Event& e) {
+    // ВАЖНО: вызывать только ВНЕ лямбды другого db.tx (вложенный tx = самодедлок)
     try {
         db_.tx([&](pqxx::work& w) {
             // сегмент, в который попало начало события. +2 с: в режиме «по
@@ -158,16 +106,25 @@ void MotionDetector::save_event(double score, double span_sec, double started_ep
                 "     AND COALESCE(ended_at, now()) > to_timestamp($3) ORDER BY started_at DESC LIMIT 1), "
                 "  to_timestamp($3), to_timestamp($3) + make_interval(secs => $2), "
                 "  make_interval(secs => $2), $1, NULLIF($4, ''))",
-                score, span_sec, started_epoch, thumbnail_file);
+                e.score, e.span_sec, e.started, e.thumbnail);
         });
-    } catch (const std::exception& e) {
-        spdlog::error("motion event save failed: {}", e.what());
+        return true;
+    } catch (const std::exception& ex) {
+        spdlog::error("motion event save failed: {}", ex.what());
+        return false;
     }
+}
+
+// БД могла перезапускаться ровно в момент конца события: оно ждёт в памяти
+void MotionDetector::save_pending() {
+    while (!pending_.empty() && save_event(pending_.front())) pending_.pop_front();
+    while (pending_.size() > kMaxPending) pending_.pop_front();
 }
 
 void MotionDetector::run() {
     while (running_) {
         reload_requested_ = false;
+        save_pending();
 
         if (!enabled()) {
             interruptible_sleep(5);
@@ -237,8 +194,6 @@ bool MotionDetector::detection_session(const std::string& url) {
     spdlog::info("motion detection running");
 
     // Состояние детектора
-    cv::Mat prev_frame;
-    cv::Mat background;             // усреднённая сцена без движения (CV_32F)
     cv::Mat best_frame;             // цветной кадр с максимальным движением (thumbnail)
     bool in_event = false;
     double event_max_score = 0;
@@ -251,18 +206,14 @@ bool MotionDetector::detection_session(const std::string& url) {
     auto last_event_end = std::chrono::steady_clock::now() - std::chrono::hours(1);
     int frame_counter = 0;
 
-    // Зоны перечитываются раз в ~5 сек (примерно каждые 100 кадров)
-    std::vector<Zone> detect_zones = parse_zones(zones_json("motion_zones_detect"));
-    std::vector<Zone> ignore_zones = parse_zones(zones_json("motion_zones_ignore"));
-
-    // Порог по sensitivity (ТЗ §22): 1.0 = самый чувствительный
-    const double sens = sensitivity();
-    const int diff_threshold = static_cast<int>(35 - sens * 25);        // 10..35
-    const double min_area_ratio = 0.02 - sens * 0.015;                  // 0.005..0.02 кадра
-    // cooldown/min_event кэшируем на сессию (и освежаем вместе с зонами) —
-    // запрос в БД на каждый анализируемый кадр грузит и БД, и API-потоки
-    int cooldown = cooldown_sec();
-    int min_event = min_event_sec();
+    // Настройки перечитываются раз в 300 кадров: запрос на каждый кадр
+    // нагружал бы и БД, и API-потоки
+    load_settings();
+    MotionAnalyzer analyzer(settings_.sensitivity);
+    auto apply_zones = [&] {
+        analyzer.set_zones(parse_zones(settings_.zones_detect), parse_zones(settings_.zones_ignore));
+    };
+    apply_zones();
 
     AVPacket* pkt = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
@@ -289,7 +240,10 @@ bool MotionDetector::detection_session(const std::string& url) {
         const double span_sec =
             std::chrono::duration<double>(event_last_motion_wall - event_first_wall).count();
         // ТЗ §22 «минимальная длительность события» — фильтр коротких срабатываний
-        if (span_sec >= min_event) {
+        if (span_sec >= settings_.min_event_sec) {
+            // пауза только после настоящего события: иначе случайный блик на
+            // долю секунды прятал человека, вошедшего в кадр сразу за ним
+            last_event_end = std::chrono::steady_clock::now();
             std::string thumb_file;
             const std::string name =
                 "event_" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) +
@@ -300,12 +254,13 @@ bool MotionDetector::detection_session(const std::string& url) {
                 thumb_file = name;
             const double started_epoch =
                 std::chrono::duration<double>(event_first_wall.time_since_epoch()).count();
-            save_event(event_max_score, span_sec, started_epoch, thumb_file);
+            pending_.push_back({event_max_score, span_sec, started_epoch, thumb_file});
+            save_pending();
             spdlog::info("motion ended: длительность {:.1f} с, max score {:.3f}", span_sec,
                          event_max_score);
         } else {
             spdlog::info("motion ended: {:.1f} с < min_event {} — событие не сохранено", span_sec,
-                         min_event);
+                         settings_.min_event_sec);
         }
         if (event_fn_)
             event_fn_("motion.ended", "{\"score\":" + std::to_string(event_max_score) + "}");
@@ -334,82 +289,26 @@ bool MotionDetector::detection_session(const std::string& url) {
             // анализируем каждый 3-й кадр — достаточно для детекции, экономит CPU
             if (++frame_counter % 3 != 0) continue;
 
-            // периодически перечитываем зоны и настройки (админ мог поменять)
             if (frame_counter % 300 == 0) {
-                detect_zones = parse_zones(zones_json("motion_zones_detect"));
-                ignore_zones = parse_zones(zones_json("motion_zones_ignore"));
-                cooldown = cooldown_sec();
-                min_event = min_event_sec();
+                load_settings();
+                apply_zones();
+                save_pending();
             }
 
-            // --- пайплайн ТЗ §21: resize → gray → blur → diff → threshold → contours ---
-            cv::Mat gray(kAnalysisHeight, kAnalysisWidth, CV_8UC1);
+            cv::Mat gray(MotionAnalyzer::kHeight, MotionAnalyzer::kWidth, CV_8UC1);
             auto* dst = gray.data;
             int dst_stride = gray.step;
             sws = sws_getCachedContext(sws, frame->width, frame->height,
-                                       static_cast<AVPixelFormat>(frame->format), kAnalysisWidth,
-                                       kAnalysisHeight, AV_PIX_FMT_GRAY8, SWS_BILINEAR, nullptr,
-                                       nullptr, nullptr);
+                                       static_cast<AVPixelFormat>(frame->format),
+                                       MotionAnalyzer::kWidth, MotionAnalyzer::kHeight, AV_PIX_FMT_GRAY8,
+                                       SWS_BILINEAR, nullptr, nullptr, nullptr);
             if (!sws) continue;
             sws_scale(sws, frame->data, frame->linesize, 0, frame->height, &dst, &dst_stride);
-            cv::GaussianBlur(gray, gray, {5, 5}, 0);
-
-            if (prev_frame.empty()) {
-                prev_frame = gray.clone();
-                gray.convertTo(background, CV_32F);
-                continue;
-            }
-
-            // Разница с фоном даёт силуэт объекта целиком. Разница соседних
-            // кадров — только узкие полоски по его краям: спокойно идущий
-            // человек не набирал порог площади и не замечался. Она нужна как
-            // второе условие: припаркованная машина или включённый свет от
-            // фона отличаются, но не движутся
-            cv::Mat diff, thresh, moving, background8;
-            background.convertTo(background8, CV_8U);
-            cv::absdiff(gray, background8, diff);
-            cv::threshold(diff, thresh, diff_threshold, 255, cv::THRESH_BINARY);
-            cv::morphologyEx(thresh, thresh, cv::MORPH_OPEN,
-                             cv::getStructuringElement(cv::MORPH_RECT, {3, 3}));
-            cv::absdiff(gray, prev_frame, diff);
-            cv::threshold(diff, moving, diff_threshold, 255, cv::THRESH_BINARY);
-            prev_frame = gray;
-            cv::accumulateWeighted(gray, background, kBackgroundRate);
-
-            // зоны ignore — зануляем
-            for (const auto& z : ignore_zones) {
-                cv::rectangle(thresh, z.to_rect(kAnalysisWidth, kAnalysisHeight), 0, cv::FILLED);
-                cv::rectangle(moving, z.to_rect(kAnalysisWidth, kAnalysisHeight), 0, cv::FILLED);
-            }
-
-            std::vector<std::vector<cv::Point>> contours;
-            cv::findContours(thresh, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
-
-            double motion_area = 0;
-            const double min_area = min_area_ratio * kAnalysisWidth * kAnalysisHeight;
-            for (const auto& c : contours) {
-                const double area = cv::contourArea(c);
-                if (area < min_area) continue;
-                const cv::Rect box = cv::boundingRect(c);
-                if (cv::countNonZero(moving(box)) < area * kMovingShare) continue;
-                // если заданы зоны детекции — контур должен пересекать хотя бы одну
-                if (!detect_zones.empty()) {
-                    bool inside = false;
-                    for (const auto& z : detect_zones)
-                        if ((box & z.to_rect(kAnalysisWidth, kAnalysisHeight)).area() > 0) {
-                            inside = true;
-                            break;
-                        }
-                    if (!inside) continue;
-                }
-                motion_area += area;
-            }
-
-            const double score = motion_area / (kAnalysisWidth * kAnalysisHeight);  // 0..1
+            const double score = analyzer.feed(gray);  // 0..1
             const auto now = std::chrono::steady_clock::now();
             const auto since_last = std::chrono::duration<double>(now - last_event_end).count();
 
-            if (score > min_area_ratio && !in_event && since_last >= cooldown) {
+            if (score > analyzer.start_score() && !in_event && since_last >= settings_.cooldown_sec) {
                 in_event = true;
                 event_start = now;
                 event_first_wall = std::chrono::system_clock::now();
@@ -423,13 +322,10 @@ bool MotionDetector::detection_session(const std::string& url) {
                     event_max_score = score;
                     grab_thumb();
                 }
-                if (score <= min_area_ratio * 0.3) {
+                if (score <= analyzer.stop_score()) {
                     // тишина: закрываем событие, когда она длится >= min_event
                     const double quiet_sec = std::chrono::duration<double>(now - event_start).count();
-                    if (quiet_sec >= min_event) {
-                        last_event_end = now;
-                        finish_event();
-                    }
+                    if (quiet_sec >= settings_.min_event_sec) finish_event();
                 } else {
                     // движение продолжается: обновляем таймер тишины и факт. границу
                     event_start = now;

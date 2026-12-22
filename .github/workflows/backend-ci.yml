@@ -37,3 +37,11 @@ jobs:
           cache-from: type=gha,scope=backend
           cache-to: type=gha,mode=max,scope=backend
         # exit code != 0 -> шаг и весь пайплайн падают автоматически
+
+      - name: Unit tests
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          target: test
+          push: false
+          cache-from: type=gha,scope=backend

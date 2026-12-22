@@ -1,14 +1,24 @@
 #include "storage_manager.hpp"
 
 #include <spdlog/spdlog.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 
 #include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <optional>
 #include <algorithm>
 #include <unordered_set>
 #include <vector>
+
+extern "C" {
+#include <libavutil/error.h>
+}
+
+#include "../media/archive_range.hpp"
 
 namespace fs = std::filesystem;
 
@@ -19,6 +29,25 @@ constexpr double kWarnThreshold = 0.8;
 // значения — иначе при пороге < 0.85 очистка вообще не запустится.
 constexpr double kCleanupHysteresis = 0.05;
 constexpr size_t kMaxHlsSessions = 12;
+constexpr auto kOrphanAge = std::chrono::minutes(5);
+constexpr int kAdoptPerCycle = 500;  // большой архив возвращаем порциями
+// время изменения файла и время в его имени расходятся — архив копировали,
+// верим имени
+constexpr double kMaxMtimeSkewSec = 180;
+
+// Начало записи для файла camera/ГГГГ/ММ/ДД/ЧЧ/ЧЧММ.mp4
+double orphan_start(const std::string& rel, double by_mtime) {
+    std::tm t{};
+    int hour_dir = 0;
+    if (std::sscanf(rel.c_str(), "camera/%4d/%2d/%2d/%2d/%2d%2d", &t.tm_year, &t.tm_mon, &t.tm_mday,
+                    &hour_dir, &t.tm_hour, &t.tm_min) != 6)
+        return by_mtime;
+    t.tm_year -= 1900;
+    t.tm_mon -= 1;
+    t.tm_isdst = -1;
+    const auto by_name = static_cast<double>(std::mktime(&t));
+    return std::abs(by_mtime - by_name) > kMaxMtimeSkewSec ? by_name : by_mtime;
+}
 }  // namespace
 
 StorageManager::StorageManager(db::Database& db, std::string recordings_path, std::string thumbnails_path,
@@ -202,33 +231,67 @@ void StorageManager::cleanup_hls_sessions() {
     }
 }
 
-void StorageManager::cleanup_orphan_files() {
+// Видео без строки в БД возвращаем в архив. Раньше такие файлы удалялись, и
+// восстановление из бэкапа стирало всё, что записано после него, а потеря тома
+// PostgreSQL стирала архив целиком. Лишнее уберёт обычная перезапись по месту
+void StorageManager::adopt_orphan_files() {
+    adopt_more_ = false;
     try {
-        const auto known = db_.tx([](pqxx::work& w) {
-            std::unordered_set<std::string> paths;
-            const auto r = w.exec("SELECT file_path FROM recordings");
-            for (const auto& row : r) paths.insert(row["file_path"].as<std::string>());
-            return paths;
+        std::unordered_set<std::string> known;
+        const bool has_camera = db_.tx([&](pqxx::work& w) {
+            known.clear();
+            for (const auto& row : w.exec("SELECT file_path FROM recordings"))
+                known.insert(row["file_path"].as<std::string>());
+            return !w.exec("SELECT 1 FROM camera WHERE id=1").empty();
         });
-        const auto cutoff = fs::file_time_type::clock::now() - std::chrono::hours(1);
-        int removed = 0;
+        if (!has_camera) return;  // мастер установки ещё не пройден
+
+        // файл, который сейчас пишется, меняется каждые несколько секунд
+        const auto cutoff = fs::file_time_type::clock::now() - kOrphanAge;
+        int adopted = 0, broken = 0;
         std::error_code ec;
         for (fs::recursive_directory_iterator it(recordings_path_, ec), end; !ec && it != end;
              it.increment(ec)) {
             std::error_code ec2;
-            if (!it->is_regular_file(ec2) || ec2) continue;
-            const auto name = it->path().filename().string();
-            if (!name.ends_with(".mp4")) continue;
-            if (it->last_write_time(ec2) >= cutoff || ec2) continue;  // свежие не трогаем
+            if (!it->is_regular_file(ec2) || ec2 || it->path().extension() != ".mp4") continue;
+            if (it->last_write_time(ec2) >= cutoff || ec2) continue;
             const auto rel = fs::relative(it->path(), recordings_path_, ec2).generic_string();
             if (ec2 || known.count(rel)) continue;
-            fs::remove(it->path(), ec2);
-            if (!ec2) ++removed;
+            if (!running_) return;
+            if (adopted + broken >= kAdoptPerCycle) {
+                adopt_more_ = true;
+                break;
+            }
+
+            struct stat st {};
+            if (stat(it->path().c_str(), &st) != 0) continue;
+            media::VideoInfo info;
+            const int rc = media::probe_file(it->path().generic_string(), info);
+            if (rc == AVERROR_INVALIDDATA || rc == AVERROR_STREAM_NOT_FOUND || rc == AVERROR_EOF ||
+                (rc == 0 && info.duration <= 0)) {
+                fs::remove(it->path(), ec2);  // видео внутри нет
+                ++broken;
+                continue;
+            }
+            if (rc != 0) continue;  // ошибка чтения диска — не повод удалять
+
+            const double started = orphan_start(rel, static_cast<double>(st.st_mtime) - info.duration);
+            db_.tx([&](pqxx::work& w) {
+                w.exec_params(
+                    "INSERT INTO recordings (camera_id, started_at, ended_at, duration, file_path, "
+                    "file_size, codec, width, height) "
+                    "SELECT 1, to_timestamp($1), to_timestamp($1) + make_interval(secs => $2), "
+                    "  make_interval(secs => $2), $3, $4, $5, $6, $7 "
+                    "WHERE NOT EXISTS (SELECT 1 FROM recordings WHERE file_path=$3)",
+                    started, info.duration, rel, static_cast<long long>(st.st_size), info.codec, info.width,
+                    info.height);
+            });
+            ++adopted;
         }
-        if (removed > 0)
-            spdlog::warn("orphan cleanup: удалено файлов записей без записи в БД: {}", removed);
+        if (adopted > 0) spdlog::warn("archive: возвращено файлов, которых не было в БД: {}", adopted);
+        if (broken > 0) spdlog::warn("archive: удалено нечитаемых файлов: {}", broken);
     } catch (const std::exception& e) {
-        spdlog::error("orphan cleanup failed: {}", e.what());
+        spdlog::error("orphan files check failed: {}", e.what());
     }
 }
 
@@ -273,7 +336,8 @@ void StorageManager::check() {
     }
 
     enforce_limit(s);
-    cleanup_old_events();
+    if (cycle_count_ % 10 == 1 || adopt_more_) adopt_orphan_files();
+    // пока архив разобран не весь, самая старая запись ещё неизвестна
+    if (!adopt_more_) cleanup_old_events();
     cleanup_hls_sessions();
-    if (cycle_count_ % 10 == 0) cleanup_orphan_files();
 }

@@ -1,0 +1,16 @@
+# Тестовая камера рядом с настоящей системой, см. run.sh
+services:
+  camera:
+    image: bluenviron/mediamtx:1.23.0-ffmpeg
+    container_name: homenvr-test-camera
+    volumes:
+      - ./tests/e2e/mediamtx.yml:/mediamtx.yml:ro
+  onvif:
+    image: python:3.13-alpine
+    container_name: homenvr-test-onvif
+    command: python -u /onvif_camera.py
+    environment:
+      ONVIF_HOST: onvif
+      RTSP_HOST: camera
+    volumes:
+      - ./tests/e2e/onvif_camera.py:/onvif_camera.py:ro

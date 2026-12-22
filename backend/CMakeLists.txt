@@ -47,28 +47,40 @@ FetchContent_MakeAvailable(crow)
 file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS src/*.cpp)
 
 add_executable(homenvr-backend ${SOURCES})
+set(HOMENVR_TARGETS homenvr-backend)
 
-target_include_directories(homenvr-backend PRIVATE
-    ${ASIO_INCLUDE_DIR}
-    ${PostgreSQL_INCLUDE_DIRS}
-)
+# Модульные тесты: docker build --target test backend
+option(HOMENVR_TESTS "Собрать модульные тесты" OFF)
+if(HOMENVR_TESTS)
+    set(TEST_SOURCES ${SOURCES})
+    list(FILTER TEST_SOURCES EXCLUDE REGEX "/main\\.cpp$")
+    add_executable(unit-tests tests/unit_tests.cpp ${TEST_SOURCES})
+    list(APPEND HOMENVR_TARGETS unit-tests)
+endif()
 
-target_link_libraries(homenvr-backend PRIVATE
-    Crow::Crow
-    nlohmann_json::nlohmann_json
-    spdlog::spdlog
-    OpenSSL::SSL
-    OpenSSL::Crypto
-    CURL::libcurl
-    PkgConfig::AVFORMAT
-    PkgConfig::AVCODEC
-    PkgConfig::AVUTIL
-    PkgConfig::SWSCALE
-    PkgConfig::SWRESAMPLE
-    PkgConfig::PUGIXML
-    ${OpenCV_LIBS}
-    ${PQXX_LIB}
-    ${ARGON2_LIB}
-    ${PostgreSQL_LIBRARIES}
-    Threads::Threads
-)
+foreach(target ${HOMENVR_TARGETS})
+    target_include_directories(${target} PRIVATE
+        ${ASIO_INCLUDE_DIR}
+        ${PostgreSQL_INCLUDE_DIRS}
+    )
+
+    target_link_libraries(${target} PRIVATE
+        Crow::Crow
+        nlohmann_json::nlohmann_json
+        spdlog::spdlog
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        CURL::libcurl
+        PkgConfig::AVFORMAT
+        PkgConfig::AVCODEC
+        PkgConfig::AVUTIL
+        PkgConfig::SWSCALE
+        PkgConfig::SWRESAMPLE
+        PkgConfig::PUGIXML
+        ${OpenCV_LIBS}
+        ${PQXX_LIB}
+        ${ARGON2_LIB}
+        ${PostgreSQL_LIBRARIES}
+        Threads::Threads
+    )
+endforeach()

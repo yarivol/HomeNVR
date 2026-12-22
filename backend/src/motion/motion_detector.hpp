@@ -2,11 +2,12 @@
 // Motion detection (ТЗ §21-26): классический CV-пайплайн на OpenCV.
 // Кадры берутся из суб-потока (ТЗ §73.3) или из уменьшенной копии основного.
 //
-// Pipeline: RTSP frame → resize → grayscale → blur → frame diff → threshold →
-//           contours (+ zones) → motion score → событие (ТЗ §21)
+// Pipeline: RTSP frame → resize → grayscale → MotionAnalyzer (разница с фоном,
+//           контуры, зоны) → motion score → событие (ТЗ §21)
 //
 // Pre-buffer (ТЗ §25): событие начинается за N секунд до детекции.
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -40,22 +41,28 @@ private:
     std::string current_url();
     void interruptible_sleep(int seconds);
 
-    // Настройки из system_settings
-    double sensitivity();        // 0.0..1.0 (слайдер в админке, ТЗ §22)
-    int min_event_sec();         // минимальная длительность события (дефолт 3)
-    int cooldown_sec();          // пауза между событиями (дефолт 10)
+    // Настройки из system_settings (ТЗ §22, §23)
+    struct Settings {
+        double sensitivity = 0.5;  // 0.0..1.0
+        int min_event_sec = 3;     // минимальная длительность события
+        int cooldown_sec = 10;     // пауза между событиями
+        std::string zones_detect = "[]", zones_ignore = "[]";
+    };
+    void load_settings();
+    Settings settings_;  // только поток run()
 
-    // Зоны (ТЗ §23): JSON-массивы прямоугольников [{x,y,w,h}] в долях кадра 0..1
-    std::string zones_json(const char* key);
-
-    // Создание события + thumbnail (ТЗ §24, §26).
-    // started_epoch / span_sec — фактические начало и длительность движения
-    // (H1 аудита: раньше писалась жёстко min_event_sec и started_at = конец-3с)
-    void save_event(double score, double span_sec, double started_epoch,
-                    const std::string& thumbnail_file);
+    // Событие (ТЗ §24, §26): фактические начало и длительность движения
+    struct Event {
+        double score, span_sec, started;  // started — unix-время
+        std::string thumbnail;
+    };
+    bool save_event(const Event& e);
+    void save_pending();
 
     db::Database& db_;
     std::string thumbnails_path_;
+
+    std::deque<Event> pending_;  // ещё не попавшие в БД
 
     EventFn event_fn_;
     UrlProvider url_provider_;

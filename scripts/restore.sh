@@ -26,7 +26,12 @@ docker compose stop backend frontend nginx
 echo "==> Восстанавливаю конфигурацию"
 cp -r "$TMP/config/." data/config/
 [ -f "$TMP/env" ] && cp "$TMP/env" .env
-cp "$TMP/nginx.conf" nginx/nginx.conf
+# nginx.conf — часть версии программы: старый из бэкапа может не подойти к
+# текущим контейнерам, поэтому не перезаписываем, а кладём рядом
+if ! cmp -s "$TMP/nginx.conf" nginx/nginx.conf; then
+  cp "$TMP/nginx.conf" nginx/nginx.conf.from-backup
+  echo "    nginx.conf в бэкапе другой, сохранён как nginx/nginx.conf.from-backup"
+fi
 load_env  # имя базы и пароль теперь из бэкапа
 
 echo "==> PostgreSQL restore"

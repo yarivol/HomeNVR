@@ -31,7 +31,7 @@ let cachedEvents: MotionEvent[] = [];
 let firstMountDone = false;
 
 export default function HomePage() {
-  const { user, loading } = useAuth();
+  const { user, loading, offline } = useAuth();
   const router = useRouter();
   const [camera, setCamera] = useState<CameraInfo | null>(cachedCamera);
   const [events, setEvents] = useState<MotionEvent[]>(cachedEvents);
@@ -93,7 +93,7 @@ export default function HomePage() {
     };
   }, [user]);
 
-  if (loading || !user) return <PageSkeleton />;
+  if (loading || !user) return <PageSkeleton offline={offline} />;
 
   async function logout() {
     await apiJson("/api/auth/logout", { method: "POST" }).catch(() => {});

@@ -47,24 +47,21 @@ std::optional<AuthUser> authenticate(const crow::request& req, db::Database& db)
     const std::string token = extract_token(req);
     if (token.empty()) return std::nullopt;
 
-    try {
-        return db.tx([&](pqxx::work& w) -> std::optional<AuthUser> {
-            const auto r = w.exec_params(
-                "SELECT u.id, u.username, r.name AS role "
-                "FROM sessions s "
-                "JOIN users u ON u.id = s.user_id "
-                "JOIN roles r ON r.id = u.role_id "
-                "WHERE s.id = $1 AND s.expires_at > now() AND u.enabled",
-                token);
-            if (r.empty()) return std::nullopt;
-            return AuthUser{r[0]["id"].as<int>(),
-                            r[0]["username"].as<std::string>(),
-                            r[0]["role"].as<std::string>()};
-        });
-    } catch (const std::exception& e) {
-        spdlog::error("auth lookup failed: {}", e.what());
-        return std::nullopt;
-    }
+    // Сбой БД летит наружу и становится ответом 503. Ответ 401 здесь
+    // выбрасывал бы всех на страницу входа при каждом рестарте PostgreSQL
+    return db.tx([&](pqxx::work& w) -> std::optional<AuthUser> {
+        const auto r = w.exec_params(
+            "SELECT u.id, u.username, r.name AS role "
+            "FROM sessions s "
+            "JOIN users u ON u.id = s.user_id "
+            "JOIN roles r ON r.id = u.role_id "
+            "WHERE s.id = $1 AND s.expires_at > now() AND u.enabled",
+            token);
+        if (r.empty()) return std::nullopt;
+        return AuthUser{r[0]["id"].as<int>(),
+                        r[0]["username"].as<std::string>(),
+                        r[0]["role"].as<std::string>()};
+    });
 }
 
 std::optional<AuthUser> require_user(const crow::request& req, db::Database& db) {

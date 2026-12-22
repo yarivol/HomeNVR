@@ -29,7 +29,7 @@ public:
 private:
     void run();
     // Один запуск ffmpeg: от старта до выхода/остановки. Возвращает время жизни, сек.
-    double run_ffmpeg(const std::string& url, bool with_audio);
+    double run_ffmpeg(const std::string& url, bool with_audio, bool hevc);
     void clean_output();
     void interruptible_sleep(int seconds);
     std::string current_url();

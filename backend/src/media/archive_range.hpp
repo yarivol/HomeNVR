@@ -18,13 +18,16 @@ struct RangePart {
 
 struct ArchiveRange {
     std::vector<RangePart> parts;
+    std::string codec;     // видеокодек, один на все куски
+    double next_wall = 0;  // дальше камера писала другим кодеком: там начинать новый кусок
     double duration() const;
     long long bytes() const;  // оценка объёма результата
 };
 
 // Бросает std::invalid_argument, если период некорректен.
 // Отсутствующие и повреждённые файлы пропускаются (ТЗ §56): один битый
-// сегмент не должен валить весь период.
+// сегмент не должен валить весь период. H.264 и H.265 в один файл не склеить,
+// поэтому на смене кодека период обрывается, см. next_wall.
 ArchiveRange find_range(db::Database& db, const std::string& recordings_path,
                         const std::string& start, const std::string& end);
 
@@ -33,5 +36,13 @@ ArchiveRange find_range(db::Database& db, const std::string& recordings_path,
 bool render(const ArchiveRange& range, const std::string& list_file,
             const std::vector<std::string>& output_args, int timeout_sec, const std::string& log_tag,
             const std::atomic<bool>* keep_running = nullptr);
+
+// Параметры видеофайла. Возвращает 0 или код ошибки FFmpeg
+struct VideoInfo {
+    double duration = 0;
+    std::string codec;
+    int width = 0, height = 0;
+};
+int probe_file(const std::string& path, VideoInfo& info);
 
 }  // namespace media

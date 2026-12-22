@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <filesystem>
 
+#include "api/common.hpp"
 #include "api/routes.hpp"
 #include "auth/session.hpp"
 #include "camera/camera_manager.hpp"
@@ -72,7 +73,9 @@ int main() {
         return 1;
     }
 
-    // База данных + миграции
+    // База данных + миграции. Соединение одно на всех: если сервер БД
+    // не отвечает, запись камеры не должна ждать его минутами
+    setenv("PGCONNECT_TIMEOUT", "5", 0);
     db::Database db(cfg.database_url);
     try {
         db.connect_with_retry();
@@ -170,6 +173,21 @@ int main() {
 
     crow::SimpleApp app;
 
+    // Всё, что вылетело из обработчика: клиенту — понятная ошибка в JSON
+    app.exception_handler([](crow::response& res) {
+        try {
+            throw;
+        } catch (const pqxx::broken_connection& e) {
+            spdlog::error("api: {}", e.what());
+            res = api::json_error(503, "База данных временно недоступна");
+        } catch (const pqxx::data_exception&) {  // битый Unicode, число вне диапазона
+            res = api::json_error(400, "Некорректные данные");
+        } catch (const std::exception& e) {
+            spdlog::error("api: {}", e.what());
+            res = api::json_error(500, "Внутренняя ошибка сервера");
+        }
+    });
+
     // Аптайм backend (ТЗ §50)
     const auto started_at = std::chrono::steady_clock::now();
 
@@ -199,7 +217,12 @@ int main() {
     // уходит с handshake автоматически); без сессии соединение отклоняем
     CROW_WEBSOCKET_ROUTE(app, "/ws")
         .onaccept([&db](const crow::request& req, void**) {
-            return auth::authenticate(req, db).has_value();
+            try {
+                return auth::authenticate(req, db).has_value();
+            } catch (const std::exception& e) {
+                spdlog::error("ws: {}", e.what());
+                return false;
+            }
         })
         .onopen([&ws_hub](crow::websocket::connection& conn) {
             ws_hub.add(&conn);

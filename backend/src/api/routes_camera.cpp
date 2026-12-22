@@ -113,7 +113,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
         [&db, &key_hex, &reload_streams](const crow::request& req) {
             if (!auth::require_admin(req, db)) return json_error(403, "Требуются права администратора");
 
-            const auto body = crow::json::load(req.body);
+            const auto body = json_object(req);
             if (!body) return json_error(400, "Некорректный JSON");
 
             // H5: разбор и валидация ДО транзакции — исключение из .s()/.i()/.b()
@@ -163,6 +163,8 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                     if (v_rtsp.has_value()) discovery::save_url(w, key_hex, false, *v_rtsp);
                     if (v_rtsp_sub.has_value()) discovery::save_url(w, key_hex, true, *v_rtsp_sub);
                 });
+            } catch (const pqxx::data_exception&) {
+                return json_error(400, "Некорректные данные");
             } catch (const std::exception& e) {
                 spdlog::error("PATCH /api/camera failed: {}", e.what());
                 return json_error(500, "Внутренняя ошибка сервера");
@@ -199,7 +201,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                 if (!first_run) return json_error(403, "Требуются права администратора");
             }
 
-            const auto body = crow::json::load(req.body);
+            const auto body = json_object(req);
             if (!body) return json_error(400, "Некорректный JSON");
             Creds c;
             std::string rtsp_url;
@@ -254,7 +256,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
     CROW_ROUTE(app, "/api/camera/autodetect").methods(crow::HTTPMethod::POST)(
         [&db, &key_hex, &reload_streams](const crow::request& req) {
             if (!auth::require_admin(req, db)) return json_error(403, "Требуются права администратора");
-            const auto body = crow::json::load(req.body);
+            const auto body = json_object(req);
             if (!body) return json_error(400, "Некорректный JSON");
             Creds c;
             try {
@@ -361,7 +363,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
         [&db, &key_hex, &reload_streams](const crow::request& req) {
             if (!auth::require_admin(req, db)) return json_error(403, "Требуются права администратора");
 
-            const auto body = crow::json::load(req.body);
+            const auto body = json_object(req);
             if (!body) return json_error(400, "Некорректный JSON");
 
             // H5: типы проверяются до использования

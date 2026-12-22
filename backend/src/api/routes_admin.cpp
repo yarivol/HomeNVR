@@ -127,7 +127,7 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetecto
         [&db, &motion, &recorder](const crow::request& req) {
             if (!auth::require_admin(req, db)) return json_error(403, "Требуются права администратора");
 
-            const auto body = crow::json::load(req.body);
+            const auto body = json_object(req);
             if (!body) return json_error(400, "Некорректный JSON");
 
             // сначала валидируем ВСЕ значения (H3): один неверный параметр —
@@ -210,7 +210,7 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetecto
         [&db](const crow::request& req) {
             if (!auth::require_admin(req, db)) return json_error(403, "Требуются права администратора");
 
-            const auto body = crow::json::load(req.body);
+            const auto body = json_object(req);
             if (!body || !body.has("username") || !body.has("password"))
                 return json_error(400, "Укажите имя пользователя и пароль");
 
@@ -259,7 +259,7 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetecto
             const auto admin = auth::require_admin(req, db);
             if (!admin) return json_error(403, "Требуются права администратора");
 
-            const auto body = crow::json::load(req.body);
+            const auto body = json_object(req);
             if (!body) return json_error(400, "Некорректный JSON");
 
             // H5 аудита: доступ к JSON-полям только с проверкой типа —

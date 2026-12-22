@@ -17,19 +17,23 @@ extern "C" {
 namespace fs = std::filesystem;
 
 namespace media {
-namespace {
 
-// Файл открывается и в нём есть видео? (только что открытый сегмент ещё пуст,
-// после отключения питания хвост может быть нечитаем)
-bool playable(const std::string& path) {
+int probe_file(const std::string& path, VideoInfo& info) {
     AVFormatContext* ctx = nullptr;
-    if (avformat_open_input(&ctx, path.c_str(), nullptr, nullptr) < 0) return false;
-    const bool ok = av_find_best_stream(ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0) >= 0;
+    int rc = avformat_open_input(&ctx, path.c_str(), nullptr, nullptr);
+    if (rc < 0) return rc;
+    rc = av_find_best_stream(ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (rc >= 0) {
+        const auto* par = ctx->streams[rc]->codecpar;
+        info.codec = avcodec_get_name(par->codec_id);
+        info.width = par->width;
+        info.height = par->height;
+        if (ctx->duration != AV_NOPTS_VALUE) info.duration = static_cast<double>(ctx->duration) / AV_TIME_BASE;
+        rc = 0;
+    }
     avformat_close_input(&ctx);
-    return ok;
+    return rc;
 }
-
-}  // namespace
 
 double ArchiveRange::duration() const {
     double d = 0;
@@ -72,9 +76,17 @@ ArchiveRange find_range(db::Database& db, const std::string& recordings_path,
         if (p.out - p.in < 0.2) continue;  // стык соседних сегментов
         std::error_code ec;
         const auto size = fs::file_size(p.path, ec);
-        if (ec || !playable(p.path)) {
+        // только что открытый сегмент ещё пуст, а после отключения питания
+        // файл может оказаться нечитаемым
+        VideoInfo info;
+        if (ec || probe_file(p.path, info) != 0) {
             spdlog::warn("archive: сегмент отсутствует или повреждён, пропускаем: {}", p.path);
             continue;
+        }
+        if (range.parts.empty()) range.codec = info.codec;
+        if (info.codec != range.codec) {
+            range.next_wall = p.wall_start;
+            break;
         }
         p.size = static_cast<long long>(size);
         range.parts.push_back(std::move(p));
@@ -98,6 +110,7 @@ bool render(const ArchiveRange& range, const std::string& list_file,
     }
     std::vector<std::string> args = {"ffmpeg", "-loglevel", "error", "-y", "-f", "concat",
                                      "-safe", "0", "-i", list_file, "-c", "copy"};
+    if (range.codec == "hevc") args.insert(args.end(), {"-tag:v", "hvc1"});  // hev1 не играют устройства Apple
     args.insert(args.end(), output_args.begin(), output_args.end());
     const bool ok = proc::run(args, timeout_sec, log_tag, keep_running);
     std::error_code ec;

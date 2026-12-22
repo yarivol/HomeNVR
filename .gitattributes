@@ -1,0 +1,2 @@
+# на Windows git иначе ставит CRLF, и bash такие скрипты не запускает
+*.sh text eol=lf

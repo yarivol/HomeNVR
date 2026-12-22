@@ -15,6 +15,14 @@ inline crow::response json_error(int code, const std::string& msg) {
     return crow::response(code, res);
 }
 
+// Тело запроса, если это JSON-объект; иначе пустое значение (false). У null,
+// чисел и массивов .has() бросает исключение, и вместо 400 получался 500
+inline crow::json::rvalue json_object(const crow::request& req) {
+    auto body = crow::json::load(req.body);
+    if (body && body.t() != crow::json::type::Object) return {};
+    return body;
+}
+
 // timestamptz -> ISO 8601 UTC. Формат ::text ("2026-09-30 18:30:00+00")
 // понимает только Chrome, в Safari new Date() даёт Invalid Date.
 inline std::string iso(const std::string& column) {

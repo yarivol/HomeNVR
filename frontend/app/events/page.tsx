@@ -18,7 +18,7 @@ function seconds(e: MotionEvent): number {
 }
 
 export default function EventsPage() {
-  const { user, loading } = useAuth();
+  const { user, loading, offline } = useAuth();
   const [day, setDay] = useState(() => localDay());
   const [events, setEvents] = useState<MotionEvent[] | null>(null);
   const [error, setError] = useState("");
@@ -42,7 +42,7 @@ export default function EventsPage() {
     };
   }, [user, day]);
 
-  if (loading || !user) return <PageSkeleton />;
+  if (loading || !user) return <PageSkeleton offline={offline} />;
 
   async function download(e: MotionEvent) {
     setExporting(e.id);

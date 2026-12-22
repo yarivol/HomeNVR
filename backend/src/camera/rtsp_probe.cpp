@@ -12,7 +12,8 @@ extern "C" {
 namespace rtsp {
 
 // URL содержит credentials — никогда не логируем его (ТЗ §58)
-bool probe(const std::string& url, int timeout_sec, const std::atomic<bool>* keep_running) {
+bool probe(const std::string& url, int timeout_sec, const std::atomic<bool>* keep_running,
+           std::string* codec) {
     AVFormatContext* fmt = avformat_alloc_context();
     if (!fmt) return false;
 
@@ -38,6 +39,7 @@ bool probe(const std::string& url, int timeout_sec, const std::atomic<bool>* kee
                 if (par->codec_type == AVMEDIA_TYPE_VIDEO) {
                     spdlog::debug("rtsp probe ok: {}x{}, codec_id={}",
                                  par->width, par->height, static_cast<int>(par->codec_id));
+                    if (codec) *codec = avcodec_get_name(par->codec_id);
                     ok = true;
                 }
                 av_packet_unref(pkt);

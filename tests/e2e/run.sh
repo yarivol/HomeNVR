@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# Сквозной тест: поднимает настоящую систему (docker compose) с тестовой камерой
+# и проходит путь пользователя, а потом аварии. Около 10 минут без учёта сборки.
+#
+# Запускать на чистой копии репозитория, где нет data/ и работающего HomeNVR:
+#   git clone … /tmp/nvr && cd /tmp/nvr && bash tests/e2e/run.sh
+# KEEP=1 — не останавливать систему после теста.
+set -u
+cd "$(dirname "$0")/../.."
+if [ -e data ] || [ -e .env ]; then
+  echo "Здесь уже есть data/ или .env. Тест перезаписывает данные, нужна чистая копия."
+  exit 2
+fi
+if docker ps -a --format '{{.Names}}' | grep -q '^homenvr-'; then
+  echo "На этой машине уже есть контейнеры homenvr-*. Тест их не трогает и не запускается."
+  exit 2
+fi
+
+BASE=http://localhost
+JAR=$(mktemp)
+passed=0 failed=0
+dc() { docker compose -f docker-compose.yml -f tests/e2e/docker-compose.test.yml "$@"; }
+api() { curl -s -m 90 -b "$JAR" -c "$JAR" -H 'Content-Type: application/json' "$@"; }
+code() { curl -s -m 30 -b "$JAR" -o /dev/null -w '%{http_code}' "$@"; }
+sql() { docker exec homenvr-postgres psql -U homenvr homenvr -Atc "$1"; }
+back() { docker exec homenvr-backend "$@"; }
+check() { # check <описание> <команда…>
+  local what="$1"; shift
+  if "$@" >/dev/null 2>&1; then echo "PASS  $what"; passed=$((passed + 1))
+  else echo "FAIL  $what"; failed=$((failed + 1)); fi
+}
+until_ok() { # until_ok <секунд> <команда…>
+  local end=$((SECONDS + $1)); shift
+  until "$@" >/dev/null 2>&1; do [ $SECONDS -lt $end ] || return 1; sleep 1; done
+}
+login() { api -X POST $BASE/api/auth/login -d '{"username":"admin","password":"password1"}' | grep -q '"ok":true'; }
+status_is() { api $BASE/api/system/status | grep -q "\"$1\":\"$2\""; }
+code_is() { [ "$(code "$BASE$1")" = "$2" ]; }
+sql_is() { [ "$(sql "$1")" = "$2" ]; }
+sql_ge() { [ "$(sql "$1")" -ge "$2" ]; }
+body_has() { api "$BASE$1" | grep -q "$2"; }
+finish() {
+  if [ $failed -gt 0 ]; then
+    echo "--- backend"; docker logs --tail 60 homenvr-backend 2>&1
+    echo "--- nginx"; docker logs --tail 10 homenvr-nginx 2>&1
+  fi
+  [ "${KEEP:-}" = 1 ] || dc down -t 30 >/dev/null 2>&1
+  rm -f "$JAR"
+}
+trap finish EXIT
+
+echo "=== запуск"
+cp .env.example .env
+mkdir -p data/config && openssl rand -hex 32 > data/config/secret_key
+dc up -d --build || exit 1
+check "система поднялась" until_ok 180 code_is /health 200
+until_ok 60 curl -sf $BASE/api/setup/status
+until_ok 60 docker exec homenvr-test-camera ffprobe -v error -rtsp_transport tcp rtsp://127.0.0.1:8554/main
+
+echo "=== мастер настройки: адрес, логин и пароль, потоки ищутся сами"
+CAM='"ip":"onvif","onvif_port":8899,"username":"cam","password":"p@ss#1&x"'
+check "проверка камеры до первого входа" grep -q '"streams_found":true' <(api -X POST $BASE/api/camera/test -d "{$CAM}")
+check "камера найдена через ONVIF" grep -q '"camera_found":true' \
+  <(api -X POST $BASE/api/setup -d "{\"username\":\"admin\",\"password\":\"password1\",\"camera\":{\"name\":\"Двор\",$CAM}}")
+check "без входа статус закрыт" code_is /api/system/status 401
+check "вход" login
+check "камера подключена" until_ok 60 status_is camera connected
+check "адреса потоков в базе зашифрованы" sql_is "SELECT count(*) FROM camera_profiles WHERE rtsp_url_encrypted LIKE '%rtsp%'" 0
+api -X PATCH $BASE/api/admin/settings -d '{"segment_duration_sec":60,"motion_min_event_sec":2,"motion_cooldown_sec":5}' >/dev/null
+check "запись идёт" until_ok 60 status_is recording running
+check "видео на камере меняется через ONVIF" grep -q '"ok":true' <(api -X PATCH $BASE/api/camera/video -d '{"fps":12,"bitrate_kbps":2048}')
+check "есть закрытый сегмент" until_ok 150 sql_ge "SELECT count(*) FROM recordings WHERE ended_at IS NOT NULL AND duration > interval '50 s'" 1
+FILE=$(sql "SELECT file_path FROM recordings WHERE ended_at IS NOT NULL ORDER BY duration DESC LIMIT 1")
+check "в файле H.264 и AAC (звук камеры G.711)" test "$(back ffprobe -v error -show_entries stream=codec_name -of csv=p=0 "/data/recordings/$FILE" | tr '\n' ' ')" = "h264 aac "
+check "событие движения с картинкой" until_ok 90 sql_ge "SELECT count(*) FROM motion_events WHERE thumbnail_path IS NOT NULL AND recording_id IS NOT NULL" 1
+
+echo "=== обход всего API"
+bash scripts/smoke_test.sh admin password1 | grep -E 'FAIL|ИТОГ'
+check "smoke_test.sh" test "${PIPESTATUS[0]}" = 0
+
+echo "=== камера с H.265 и звуком AAC"
+T0=$(date -u +%FT%TZ)
+api -X PATCH $BASE/api/camera -d '{"rtsp_url":"rtsp://camera:8554/hevc","rtsp_sub_url":""}' >/dev/null
+check "запись H.265 идёт" until_ok 60 sql_ge "SELECT count(*) FROM recordings WHERE codec='hevc' AND started_at < now() - interval '25 s'" 1
+check "прямой эфир в fMP4 (иначе не играет Safari)" until_ok 60 body_has /stream/live/index.m3u8 EXT-X-MAP
+T1=$(date -u -d '-20 sec' +%FT%TZ) T2=$(date -u -d '-5 sec' +%FT%TZ)
+ID=$(api -X POST $BASE/api/export -d "{\"start\":\"$T1\",\"end\":\"$T2\"}" | tr -dc 0-9)
+check "скачивание готово" until_ok 40 body_has "/api/export/$ID" READY
+check "в файле hvc1 и звук" test "$(back ffprobe -v error -show_entries stream=codec_tag_string -of csv=p=0 "/data/exports/export_$ID.mp4" | tr '\n' ' ')" = "hvc1 mp4a "
+URL=$(api -X POST $BASE/api/archive/session -d "{\"start\":\"$T1\",\"end\":\"$T2\"}" | sed 's/.*"url":"\([^"]*\)".*/\1/')
+check "архив в fMP4" body_has "$URL" EXT-X-MAP
+# период на стыке кодеков: просмотр обрывается на стыке, скачивание объясняет почему
+T3=$(date -u -d "$T0 -20 sec" +%FT%TZ)
+check "смена кодека: просмотр до стыка" grep -q '"next":' <(api -X POST $BASE/api/archive/session -d "{\"start\":\"$T3\",\"end\":\"$T2\"}")
+check "смена кодека: скачивание объясняет отказ" grep -q 'H.265' <(api -X POST $BASE/api/export -d "{\"start\":\"$T3\",\"end\":\"$T2\"}")
+api -X POST $BASE/api/camera/autodetect -d '{}' >/dev/null
+check "возврат на H.264" until_ok 60 sql_is "SELECT codec FROM recordings ORDER BY id DESC LIMIT 1" h264
+sleep 5
+
+echo "=== рестарт PostgreSQL"
+RESTARTS=$(docker inspect -f '{{.State.StartedAt}}' homenvr-backend)
+docker stop -t 5 homenvr-postgres >/dev/null
+check "без базы ответ 503, а не «войдите заново»" until_ok 20 code_is /api/auth/me 503
+sleep 10
+docker start homenvr-postgres >/dev/null
+check "после возврата базы сессия жива" until_ok 40 code_is /api/auth/me 200
+check "backend при этом не перезапускался" test "$RESTARTS" = "$(docker inspect -f '{{.State.StartedAt}}' homenvr-backend)"
+check "запись не прервалась" status_is recording running
+
+echo "=== обрыв камеры"
+docker stop -t 2 homenvr-test-camera >/dev/null
+check "пропажа замечена" until_ok 60 status_is camera reconnecting
+docker start homenvr-test-camera >/dev/null
+check "запись возобновилась сама" until_ok 90 status_is recording running
+check "в архиве нет видео, которого не было" sql_is \
+  "SELECT count(*) FROM recordings a JOIN recordings b ON b.id > a.id AND b.started_at < a.ended_at - interval '1 s'" 0
+
+echo "=== отключение питания (SIGKILL) и новый адрес контейнера"
+sleep 15
+docker kill homenvr-backend >/dev/null
+NET=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}' homenvr-nginx)
+docker run -d --rm --name homenvr-test-squatter --network "$NET" alpine sleep 600 >/dev/null # занимает прежний адрес
+docker start homenvr-backend >/dev/null
+check "nginx нашёл backend по новому адресу" until_ok 60 code_is /health 200
+docker rm -f homenvr-test-squatter >/dev/null
+login
+check "оборванные записи закрыты" until_ok 30 sql_is "SELECT count(*) FROM recordings WHERE ended_at IS NULL AND started_at < now() - interval '70 s'" 0
+FILE=$(sql "SELECT file_path FROM recordings WHERE ended_at IS NOT NULL ORDER BY id DESC LIMIT 1")
+check "оборванный файл читается" back ffmpeg -v error -xerror -i "/data/recordings/$FILE" -f null -
+check "живое видео вернулось" until_ok 60 code_is /stream/live/index.m3u8 200
+
+echo "=== бэкап и восстановление"
+check "backup.sh" ./scripts/backup.sh
+BACKUP=$(docker run --rm -v "$PWD/data/backups:/b" alpine sh -c 'ls -t /b | head -1')
+BEFORE=$(sql "SELECT count(*) FROM recordings")
+check "после бэкапа записано ещё" until_ok 150 sql_ge "SELECT count(*) FROM recordings WHERE ended_at IS NOT NULL" $((BEFORE + 1))
+api -X POST $BASE/api/admin/users -d '{"username":"later","password":"password2","role":"USER"}' >/dev/null
+back find /data/recordings -name '*.mp4' -mmin +0.3 -exec touch -d '-20 min' {} +
+AGED=$(back find /data/recordings -name '*.mp4' -mmin +10 | wc -l)
+check "restore.sh" bash -c "echo yes | ./scripts/restore.sh data/backups/$BACKUP"
+check "система поднялась после восстановления" until_ok 90 code_is /health 200
+check "вход со старым паролем" login
+check "пользователь, созданный после бэкапа, пропал" sql_is "SELECT count(*) FROM users WHERE username='later'" 0
+check "видео, записанное после бэкапа, вернулось в архив" until_ok 90 sql_ge "SELECT count(*) FROM recordings WHERE ended_at IS NOT NULL" "$AGED"
+check "файлы на месте" test "$(back find /data/recordings -name '*.mp4' -mmin +10 | wc -l)" = "$AGED"
+check "время возвращённых записей верное" sql_is "SELECT count(*) FROM recordings WHERE started_at < now() - interval '40 min'" 0
+
+echo "=== запись по движению"
+api -X PATCH $BASE/api/admin/settings -d '{"recording_mode":"motion"}' >/dev/null
+check "в тишине ждёт" until_ok 60 status_is recording armed
+check "на движение включается" until_ok 60 status_is recording running
+check "и выключается" until_ok 60 status_is recording armed
+
+echo "=== остановка"
+docker stop -t 30 homenvr-backend >/dev/null
+check "все записи закрыты" sql_is "SELECT count(*) FROM recordings WHERE ended_at IS NULL" 0
+check "код выхода 0" test "$(docker inspect -f '{{.State.ExitCode}}' homenvr-backend)" = 0
+check "паролей в логах нет" bash -c "! docker logs homenvr-backend 2>&1 | grep -qE 'p@ss|p%40ss'"
+
+echo
+echo "=== ИТОГ: $passed passed, $failed failed"
+[ $failed = 0 ]

@@ -9,7 +9,8 @@ namespace rtsp {
 // timeout_sec — таймаут подключения (TCP).
 // Возвращает true, если поток открылся и удалось получить видеопакет.
 // keep_running — прервать проверку, как только флаг станет false.
+// codec — сюда записать название видеокодека (h264, hevc).
 bool probe(const std::string& url, int timeout_sec = 10,
-           const std::atomic<bool>* keep_running = nullptr);
+           const std::atomic<bool>* keep_running = nullptr, std::string* codec = nullptr);
 
 }  // namespace rtsp

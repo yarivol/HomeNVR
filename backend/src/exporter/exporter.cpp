@@ -72,6 +72,14 @@ long long Exporter::create(const std::string& start_iso, const std::string& end_
     // Валидация и создание задачи — приведение типов делает PostgreSQL
     try {
         return db_.tx([&](pqxx::work& w) {
+            const auto codecs = w.exec_params(
+                "SELECT count(DISTINCT codec) FROM recordings WHERE camera_id=1 "
+                "  AND started_at < $2::timestamptz AND COALESCE(ended_at, now()) > $1::timestamptz",
+                start_iso, end_iso);
+            if (codecs[0][0].as<int>() > 1)
+                throw std::invalid_argument(
+                    "В этом периоде камеру переключали между H.264 и H.265, одним файлом его не скачать. "
+                    "Выберите время до или после переключения");
             const auto r = w.exec_params(
                 "INSERT INTO exports (camera_id, start_time, end_time, status, expires_at) "
                 "SELECT 1, $1::timestamptz, $2::timestamptz, 'QUEUED', now() + interval '1 hour' "
@@ -89,23 +97,19 @@ long long Exporter::create(const std::string& start_iso, const std::string& end_
 }
 
 std::optional<Exporter::ExportInfo> Exporter::get(long long id) {
-    try {
-        return db_.tx([&](pqxx::work& w) -> std::optional<ExportInfo> {
-            const auto r = w.exec_params(
-                "SELECT id, status, file_path, start_time::text, end_time::text "
-                "FROM exports WHERE id=$1", id);
-            if (r.empty()) return std::nullopt;
-            ExportInfo info;
-            info.id = r[0]["id"].as<long long>();
-            info.status = r[0]["status"].as<std::string>();
-            if (!r[0]["file_path"].is_null()) info.file_name = r[0]["file_path"].as<std::string>();
-            info.start_time = r[0]["start_time"].as<std::string>();
-            info.end_time = r[0]["end_time"].as<std::string>();
-            return info;
-        });
-    } catch (...) {
-        return std::nullopt;
-    }
+    return db_.tx([&](pqxx::work& w) -> std::optional<ExportInfo> {
+        const auto r = w.exec_params(
+            "SELECT id, status, file_path, start_time::text, end_time::text "
+            "FROM exports WHERE id=$1", id);
+        if (r.empty()) return std::nullopt;
+        ExportInfo info;
+        info.id = r[0]["id"].as<long long>();
+        info.status = r[0]["status"].as<std::string>();
+        if (!r[0]["file_path"].is_null()) info.file_name = r[0]["file_path"].as<std::string>();
+        info.start_time = r[0]["start_time"].as<std::string>();
+        info.end_time = r[0]["end_time"].as<std::string>();
+        return info;
+    });
 }
 
 void Exporter::process(long long id, const std::string& start_iso, const std::string& end_iso) {

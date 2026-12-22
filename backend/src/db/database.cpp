@@ -14,11 +14,46 @@ namespace db {
 
 Database::Database(std::string url) : url_(std::move(url)) {}
 
+Database::~Database() {
+    {
+        std::lock_guard lock(mutex_);
+        stop_ = true;
+    }
+    lost_.notify_one();
+    if (reconnector_.joinable()) reconnector_.join();
+}
+
+void Database::reconnect_loop() {
+    std::unique_lock lock(mutex_);
+    while (true) {
+        lost_.wait(lock, [&] { return stop_ || !conn_; });
+        if (stop_) return;
+        lock.unlock();
+        std::unique_ptr<pqxx::connection> fresh;
+        std::string error;
+        try {
+            fresh = std::make_unique<pqxx::connection>(url_);
+        } catch (const std::exception& e) {
+            error = e.what();
+        }
+        lock.lock();
+        if (fresh) {
+            conn_ = std::move(fresh);
+            spdlog::info("database reconnected");
+            connected_.notify_all();
+        } else {
+            spdlog::warn("database is unavailable: {}", error);
+            lost_.wait_for(lock, std::chrono::seconds(1), [&] { return stop_; });
+        }
+    }
+}
+
 void Database::connect_with_retry(int attempts, int delay_sec) {
     for (int i = 1; i <= attempts; ++i) {
         try {
             conn_ = std::make_unique<pqxx::connection>(url_);
             spdlog::info("database connected");
+            reconnector_ = std::thread([this] { reconnect_loop(); });
             return;
         } catch (const std::exception& e) {
             spdlog::warn("database not ready (attempt {}/{}): {}", i, attempts, e.what());

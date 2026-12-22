@@ -24,22 +24,40 @@ export function clearAuthCache() {
   cachedUser = null;
 }
 
-export function useAuth(): { user: User | null; loading: boolean } {
+const RETRY_MS = 3000;
+// сервер выключен целиком: браузер сам ждал бы ответа минуты
+const TIMEOUT_MS = 8000;
+
+// AbortSignal.timeout короче, но его нет в iOS 15
+function fetchWithTimeout(url: string): Promise<Response> {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), TIMEOUT_MS);
+  return fetch(url, { signal: abort.signal }).finally(() => clearTimeout(timer));
+}
+
+// offline: сервер или база не отвечают (перезапуск, обновление). Это не повод
+// отправлять человека на страницу входа: ждём и пробуем снова
+export function useAuth(): { user: User | null; loading: boolean; offline: boolean } {
   const [user, setUser] = useState<User | null>(cachedUser);
   const [loading, setLoading] = useState(!cachedUser);
+  const [offline, setOffline] = useState(false);
   const router = useRouter();
 
   useEffect(() => {
-    (async () => {
+    let alive = true;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const check = async () => {
       try {
-        const setup = await fetch("/api/setup/status").then((r) => r.json());
+        const setup = await fetchWithTimeout("/api/setup/status").then((r) => r.json());
+        if (!alive) return;
         // именно false: при сбое базы приходит ошибка без этого поля, и
         // отправлять настроенную систему в мастер установки нельзя
         if (setup.completed === false) {
           router.replace("/setup");
           return;
         }
-        const res = await fetch("/api/auth/me", { credentials: "same-origin" });
+        const res = await fetchWithTimeout("/api/auth/me");
+        if (!alive) return;
         if (res.status === 401) {
           cachedUser = null;
           setUser(null);
@@ -52,15 +70,21 @@ export function useAuth(): { user: User | null; loading: boolean } {
         // перезапускает на странице все эффекты, зависящие от user
         if (JSON.stringify(fresh) !== JSON.stringify(cachedUser)) cachedUser = fresh;
         setUser(cachedUser);
-      } catch {
-        // сеть упала: разлогиниваем только если сессии нет в кэше,
-        // иначе оставляем UI — фоновые API-вызовы сами уйдут на /login при 401
-        if (!cachedUser) router.replace("/login");
-      } finally {
+        setOffline(false);
         setLoading(false);
+      } catch {
+        // с кэшем страница уже показана, фоновые запросы сами уйдут на /login при 401
+        if (!alive || cachedUser) return;
+        setOffline(true);
+        retry = setTimeout(check, RETRY_MS);
       }
-    })();
+    };
+    check();
+    return () => {
+      alive = false;
+      clearTimeout(retry);
+    };
   }, [router]);
 
-  return { user, loading };
+  return { user, loading, offline };
 }

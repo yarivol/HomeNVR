@@ -1,0 +1,217 @@
+// Модульные тесты без внешних зависимостей: чистая логика, которую сложно
+// проверить через API. Сборка: cmake -DHOMENVR_TESTS=ON, запуск: unit-tests
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <opencv2/imgproc.hpp>
+#include <string>
+#include <thread>
+
+#include "../src/api/common.hpp"
+#include "../src/camera/rtsp_url.hpp"
+#include "../src/common/crypto.hpp"
+#include "../src/common/process.hpp"
+#include "../src/motion/motion_analyzer.hpp"
+
+namespace {
+int failed = 0, passed = 0;
+void check(bool ok, const char* expr, int line) {
+    if (ok) {
+        ++passed;
+        return;
+    }
+    ++failed;
+    std::printf("FAIL строка %d: %s\n", line, expr);
+}
+#define CHECK(x) check((x), #x, __LINE__)
+
+template <typename F>
+bool throws(F&& f) {
+    try {
+        f();
+    } catch (const std::exception&) {
+        return true;
+    }
+    return false;
+}
+
+// --- детектор движения ---
+
+// Сцена с текстурой и шумом матрицы; draw дорисовывает движение
+class Scene {
+public:
+    Scene() : base_(MotionAnalyzer::kHeight, MotionAnalyzer::kWidth, CV_8UC1), rng_(1) {
+        for (int y = 0; y < base_.rows; ++y)
+            for (int x = 0; x < base_.cols; ++x)
+                base_.at<uchar>(y, x) = static_cast<uchar>(90 + 30 * ((x / 16 + y / 16) % 2));
+    }
+    template <typename F>
+    cv::Mat frame(F&& draw, double noise = 6) {
+        cv::Mat f = base_.clone();
+        draw(f);
+        cv::Mat n(f.size(), CV_16SC1);
+        rng_.fill(n, cv::RNG::NORMAL, 0, noise);
+        cv::Mat out;
+        cv::add(f, n, out, cv::noArray(), CV_8U);
+        return out;
+    }
+
+private:
+    cv::Mat base_;
+    cv::RNG rng_;
+};
+const auto nothing = [](cv::Mat&) {};
+
+// сколько кадров из n детектор считает движением
+template <typename F>
+int moving_frames(MotionAnalyzer& a, Scene& s, int n, F&& draw, double noise = 6) {
+    int hits = 0;
+    for (int i = 0; i < n; ++i)
+        if (a.feed(s.frame([&](cv::Mat& f) { draw(f, i); }, noise)) > a.start_score()) ++hits;
+    return hits;
+}
+// человек ростом 1/6 кадра: 10-15 м от камеры
+const auto walker = [](cv::Mat& f, int i) {
+    cv::rectangle(f, {(20 + i * 3) % 300, 90, 11, 30}, 200, cv::FILLED);
+};
+
+void test_motion() {
+    {
+        Scene s;
+        MotionAnalyzer a(0.5);
+        CHECK(moving_frames(a, s, 100, [](cv::Mat&, int) {}) == 0);  // пустая сцена
+        CHECK(moving_frames(a, s, 80, walker) > 60);                 // далёкий человек виден
+        moving_frames(a, s, 60, [](cv::Mat&, int) {});
+        CHECK(moving_frames(a, s, 60, [](cv::Mat&, int) {}) == 0);  // ушёл — тишина
+    }
+    {
+        Scene s;
+        MotionAnalyzer a(0.5);
+        CHECK(moving_frames(a, s, 100, [](cv::Mat&, int) {}, 14) == 0);  // ночной шум
+    }
+    {
+        Scene s;  // включили свет: вспышка на пару кадров, но не «движение» на минуту
+        MotionAnalyzer a(0.5);
+        moving_frames(a, s, 20, [](cv::Mat&, int) {});
+        CHECK(moving_frames(a, s, 60, [](cv::Mat& f, int) { f += 60; }) <= 3);
+    }
+    {
+        Scene s;  // машина подъехала и стоит
+        MotionAnalyzer a(0.5);
+        moving_frames(a, s, 20, [](cv::Mat&, int) {});
+        CHECK(moving_frames(a, s, 60, [](cv::Mat& f, int) { cv::rectangle(f, {100, 80, 60, 40}, 220, cv::FILLED); }) <= 3);
+    }
+    {
+        Scene s;  // ветка качается перед камерой: сначала срабатывает, потом к ней привыкаем
+        MotionAnalyzer a(0.5);
+        const auto branch = [](cv::Mat& f, int i) {
+            for (int k = 0; k < 6; ++k)
+                cv::rectangle(f, {60 + k * 24 + (i % 4 < 2 ? 0 : 8), 20, 8, 60}, i % 2 ? 40 : 170, cv::FILLED);
+        };
+        const int first = moving_frames(a, s, 60, branch);
+        moving_frames(a, s, 300, branch);
+        const int later = moving_frames(a, s, 100, branch);
+        CHECK(first > 10);
+        CHECK(later < 10);
+        // человек в стороне от ветки при этом виден
+        CHECK(moving_frames(a, s, 80, [&](cv::Mat& f, int i) { branch(f, i); walker(f, i); }) > 50);
+    }
+    {
+        Scene s;  // зоны
+        MotionAnalyzer ignore(0.5), detect(0.5), other(0.5);
+        ignore.set_zones({}, {{0, 0.4, 1, 0.4}});
+        detect.set_zones({{0, 0.4, 1, 0.4}}, {});
+        other.set_zones({{0, 0, 1, 0.2}}, {});
+        for (MotionAnalyzer* a : {&ignore, &detect, &other}) a->feed(s.frame(nothing));
+        CHECK(moving_frames(ignore, s, 80, walker) == 0);
+        CHECK(moving_frames(detect, s, 80, walker) > 60);
+        CHECK(moving_frames(other, s, 80, walker) == 0);
+    }
+    {
+        // чувствительность: на минимуме мелочь не замечаем, порог меняется монотонно
+        CHECK(MotionAnalyzer(0).start_score() > MotionAnalyzer(0.5).start_score());
+        CHECK(MotionAnalyzer(0.5).start_score() > MotionAnalyzer(1).start_score());
+        Scene s;
+        MotionAnalyzer a(0);
+        CHECK(moving_frames(a, s, 80, walker) == 0);
+    }
+    CHECK(parse_zones("[]").empty());
+    CHECK(parse_zones("не json").empty());
+    CHECK(parse_zones("[1,2]").empty());
+    CHECK(parse_zones(R"([{"x":0.1,"y":0.2,"w":0.3,"h":0.4}])").size() == 1);
+}
+
+// --- адреса камеры, шифрование, процессы, даты ---
+
+void test_rtsp() {
+    CHECK(rtsp::valid_url("rtsp://1.2.3.4/a"));
+    CHECK(!rtsp::valid_url("file:///etc/passwd"));
+    CHECK(rtsp::with_credentials("rtsp://h:554/s", "cam", "p@ss#1&x") == "rtsp://cam:p%40ss%231%26x@h:554/s");
+    CHECK(rtsp::with_credentials("rtsp://a:b@h/s", "cam", "x") == "rtsp://a:b@h/s");
+    CHECK(rtsp::with_credentials("rtsp://h/s?u=a@b", "cam", "x") == "rtsp://cam:x@h/s?u=a@b");
+    CHECK(rtsp::with_credentials("rtsp://h/s", "", "x") == "rtsp://h/s");
+    CHECK(rtsp::strip_credentials("rtsp://a:b@h/s") == "rtsp://h/s");
+    CHECK(proc::mask_credentials("open rtsp://a:b@h/s failed") == "open rtsp://***@h/s failed");
+}
+
+void test_crypto() {
+    const std::string key(64, 'a'), other(64, 'b');
+    for (const std::string text : {std::string(""), std::string("пароль p@ss"), std::string(5000, 'x')}) {
+        const auto e = crypto::encrypt(text, key);
+        CHECK(e.find(text) == std::string::npos || text.empty());
+        CHECK(crypto::decrypt(e, key) == text);
+        CHECK(e != crypto::encrypt(text, key));  // новый iv каждый раз
+        CHECK(throws([&] { crypto::decrypt(e, other); }));
+    }
+    CHECK(throws([&] { crypto::decrypt("мусор", key); }));
+}
+
+void test_process() {
+    CHECK(proc::run({"true"}, 5, "test"));
+    CHECK(!proc::run({"false"}, 5, "test"));
+    CHECK(!proc::run({"no-such-binary-here"}, 5, "test"));
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(!proc::run({"sleep", "30"}, 1, "test"));  // таймаут
+    std::atomic<bool> keep{true};
+    std::thread stopper([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        keep = false;
+    });
+    CHECK(!proc::run({"sleep", "30"}, 30, "test", &keep));  // остановка backend'а
+    stopper.join();
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(8));
+    proc::terminate(-1);  // не должно убить всех вокруг
+    CHECK(getpid() > 0);
+}
+
+void test_dates() {
+    CHECK(api::valid_date_str("2026-02-28"));
+    CHECK(api::valid_date_str("2028-02-29"));
+    for (const char* bad : {"2026-02-29", "2026-13-01", "2026-00-10", "2026-1-1", "", "2026-01-0a", "1999-01-01"})
+        CHECK(!api::valid_date_str(bad));
+
+    const auto period = [](const std::string& q) {
+        crow::request r;
+        r.url_params = crow::query_string("/x?" + q);
+        return api::period(r).has_value();
+    };
+    CHECK(period("from=1700000000000&to=1700000100000"));
+    CHECK(!period("from=1700000100000&to=1700000000000"));  // конец раньше начала
+    CHECK(!period("from=1700000000000&to=1800000000000"));  // больше 32 дней
+    CHECK(!period("from=1700000000000"));
+    CHECK(!period("from=abc&to=1700000100000"));
+    CHECK(!period("from=99999999999999999999&to=99999999999999999999"));
+}
+}  // namespace
+
+int main() {
+    test_motion();
+    test_rtsp();
+    test_crypto();
+    test_process();
+    test_dates();
+    std::printf("unit: %d passed, %d failed\n", passed, failed);
+    return failed ? 1 : 0;
+}

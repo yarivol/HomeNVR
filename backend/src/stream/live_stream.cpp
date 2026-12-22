@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <vector>
 
+#include "../camera/rtsp_probe.hpp"
 #include "../common/process.hpp"
 
 namespace fs = std::filesystem;
@@ -55,11 +56,12 @@ void LiveStream::clean_output() {
     for (const auto& entry : fs::directory_iterator(live_path_, ec)) {
         const auto ext = entry.path().extension();
         std::error_code ec2;
-        if (ext == ".m3u8" || ext == ".ts" || ext == ".tmp") fs::remove(entry.path(), ec2);
+        if (ext == ".m3u8" || ext == ".ts" || ext == ".m4s" || ext == ".mp4" ||
+            ext == ".tmp") fs::remove(entry.path(), ec2);
     }
 }
 
-double LiveStream::run_ffmpeg(const std::string& url, bool with_audio) {
+double LiveStream::run_ffmpeg(const std::string& url, bool with_audio, bool hevc) {
     int fds[2];
     if (pipe2(fds, O_CLOEXEC) != 0) return 0;
     fcntl(fds[0], F_SETFL, O_NONBLOCK);
@@ -75,6 +77,9 @@ double LiveStream::run_ffmpeg(const std::string& url, bool with_audio) {
         for (const char* a : {"-map", "0:a:0?", "-c:a", "aac", "-ar", "44100", "-b:a", "64k"})
             args.emplace_back(a);
     }
+    // H.265 Safari играет только в fMP4 и с меткой hvc1
+    if (hevc)
+        for (const char* a : {"-tag:v", "hvc1", "-hls_segment_type", "fmp4"}) args.emplace_back(a);
     // epoch: после перезапуска номера сегментов продолжают расти — иначе плеер
     // видит «прошлое» и замирает; omit_endlist: поток не считается законченным
     for (const char* a : {"-f", "hls", "-hls_time", "2", "-hls_list_size", "6",
@@ -121,7 +126,12 @@ void LiveStream::run() {
         }
 
         clean_output();
-        const double alive_sec = run_ffmpeg(url, with_audio);
+        std::string codec;
+        if (!rtsp::probe(url, 10, &running_, &codec)) {
+            interruptible_sleep(5);
+            continue;
+        }
+        const double alive_sec = run_ffmpeg(url, with_audio, codec == "hevc");
         clean_output();
         if (!running_ || reload_requested_) continue;
 

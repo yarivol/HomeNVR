@@ -39,6 +39,7 @@ crow::response serve_file(const std::string& dir, const std::string& file) {
         res.set_header("Cache-Control", "private, max-age=3600");
     } else if (file.ends_with(".mp4") || file.ends_with(".m4s")) {
         res.set_header("Content-Type", "video/mp4");
+        res.set_header("Cache-Control", "no-cache");  // init.mp4 меняется вместе с камерой
     }
     return res;
 }
@@ -115,12 +116,13 @@ void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& ex
 
     // POST /api/archive/session {start, end} — HLS-плейлист периода (ТЗ §73.2).
     // ISO 8601: "2026-09-30T18:30:00+03:00". Ответ: url и parts — какому моменту
-    // реального времени (at, мс) соответствует секунда плеера (offset)
+    // реального времени (at, мс) соответствует секунда плеера (offset).
+    // next — с какого момента просить следующий кусок, если период оборван сменой кодека
     CROW_ROUTE(app, "/api/archive/session").methods(crow::HTTPMethod::POST)(
         [&db, &hls_path, &recordings_path](const crow::request& req) {
             if (!auth::require_user(req, db)) return json_error(401, "Нет авторизации");
 
-            const auto body = crow::json::load(req.body);
+            const auto body = json_object(req);
             if (!body || !body.has("start") || !body.has("end"))
                 return json_error(400, "Укажите начало и конец периода");
 
@@ -154,9 +156,11 @@ void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& ex
 
             // потолок 60 с: stream copy быстрый, а зависший процесс не должен
             // навсегда занять HTTP-поток
-            if (!media::render(range, (dir / "list.txt").generic_string(),
-                               {"-f", "hls", "-hls_time", "4", "-hls_playlist_type", "vod", playlist}, 60,
-                               "archive session") ||
+            std::vector<std::string> hls = {"-f", "hls", "-hls_time", "4", "-hls_playlist_type", "vod"};
+            // H.265 в MPEG-TS Safari не играет, только в fMP4
+            if (range.codec == "hevc") hls.insert(hls.end(), {"-hls_segment_type", "fmp4"});
+            hls.push_back(playlist);
+            if (!media::render(range, (dir / "list.txt").generic_string(), hls, 60, "archive session") ||
                 !std::filesystem::exists(playlist, ec)) {
                 std::filesystem::remove_all(dir, ec);
                 return json_error(500, "Не удалось подготовить запись");
@@ -175,6 +179,7 @@ void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& ex
                 parts.push_back(std::move(item));
             }
             res["parts"] = std::move(parts);
+            if (range.next_wall > 0) res["next"] = static_cast<std::int64_t>(range.next_wall * 1000);
             return crow::response(200, res);
         });
 
@@ -183,7 +188,7 @@ void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& ex
         [&db, &exporter](const crow::request& req) {
             if (!auth::require_user(req, db)) return json_error(401, "Нет авторизации");
 
-            const auto body = crow::json::load(req.body);
+            const auto body = json_object(req);
             if (!body || !body.has("start") || !body.has("end"))
                 return json_error(400, "Укажите начало и конец периода");
 

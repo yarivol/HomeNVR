@@ -3,7 +3,9 @@
 #include <spdlog/spdlog.h>
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
@@ -21,6 +23,10 @@ namespace {
 constexpr int kMaxWriteErrors = 25;
 // больше — это уже не накопившийся буфер, а врущие метки времени камеры
 constexpr double kMaxStartFixSec = 10;
+// к этому моменту накопившийся буфер уже разобран и начало сегмента известно точно
+constexpr std::int64_t kStartSettledUs = 3'000'000;
+// видео закончилось раньше закрытия файла: камера молчала до таймаута чтения
+constexpr double kMaxTailSec = 2;
 
 double unix_now() {
     return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -59,7 +65,12 @@ bool fits_mp4(const AVOutputFormat* fmt, AVCodecID id) {
 SegmentWriter::SegmentWriter(db::Database& db, std::string recordings_path)
     : db_(db), root_(std::move(recordings_path)) {}
 
-double SegmentWriter::elapsed_sec() const { return out_ ? unix_now() - meta_.started : 0; }
+// По монотонным часам: перевод системного времени назад иначе остановил бы
+// нарезку, и сегмент рос бы часами
+double SegmentWriter::elapsed_sec() const {
+    if (!out_) return 0;
+    return lead_sec_ + std::chrono::duration<double>(std::chrono::steady_clock::now() - opened_).count();
+}
 
 void SegmentWriter::free_output() {
     if (!out_) return;
@@ -78,6 +89,10 @@ bool SegmentWriter::open(AVFormatContext* in, int video_idx, int audio_idx, doub
     audio_idx_ = audio_idx;
     out_audio_ = -1;
     started_ = false;
+    start_saved_ = false;
+    video_end_us_ = 0;
+    lead_sec_ = lead_sec;
+    opened_ = std::chrono::steady_clock::now();
     write_errors_ = 0;
 
     meta_ = Meta{};
@@ -96,7 +111,8 @@ bool SegmentWriter::open(AVFormatContext* in, int video_idx, int audio_idx, doub
         free_output();
         return false;
     }
-    vs->codecpar->codec_tag = 0;
+    // H.265 по умолчанию помечается hev1, а такой файл не открывают iPhone и QuickTime
+    vs->codecpar->codec_tag = vpar->codec_id == AV_CODEC_ID_HEVC ? MKTAG('h', 'v', 'c', '1') : 0;
     vs->time_base = in->streams[video_idx]->time_base;
 
     if (audio_idx >= 0) {
@@ -197,6 +213,11 @@ bool SegmentWriter::write(const AVPacket* src) {
     if (is_video) {
         const double start = unix_now() - rel_us / 1e6;
         if (start < meta_.started && meta_.started - start < kMaxStartFixSec) meta_.started = start;
+        video_end_us_ = std::max(video_end_us_, rel_us);
+        if (!start_saved_ && rel_us >= kStartSettledUs) {
+            start_saved_ = true;
+            save(meta_);
+        }
     }
 
     if (!is_video && audio_) {
@@ -211,6 +232,9 @@ bool SegmentWriter::write(const AVPacket* src) {
 
     AVPacket* pkt = av_packet_clone(src);
     if (!pkt) return true;
+    // звук AAC приходит из RTSP без этого флага, а без него ffmpeg при stream copy
+    // выбрасывает дорожку целиком: архив и скачанные файлы оставались немыми
+    if (!is_video) pkt->flags |= AV_PKT_FLAG_KEY;
     const std::int64_t base = av_rescale_q(base_us_, AV_TIME_BASE_Q, tb);
     pkt->pts = (src->pts != AV_NOPTS_VALUE ? src->pts : dts) - base;
     pkt->dts = dts - base;
@@ -251,6 +275,10 @@ void SegmentWriter::close() {
     }
     meta_.size = static_cast<long long>(size);
     meta_.ended = unix_now();
+    // Камера пропала: файл закрывается через десятки секунд после последнего
+    // кадра, и архив обещал бы видео, которого нет
+    const double video_end = meta_.started + video_end_us_ / 1e6;
+    if (std::abs(meta_.ended - video_end) > kMaxTailSec) meta_.ended = video_end;
     retry_pending();
     if (!save(meta_)) pending_.push_back(meta_);
     spdlog::info("segment closed: {}", meta_.path);
@@ -261,12 +289,19 @@ bool SegmentWriter::save(Meta& m) {
         m.id = db_.tx([&](pqxx::work& w) {
             // db.tx может повторить лямбду после реконнекта — m внутри не меняем
             long long id = m.id;
+            if (id == 0) {
+                // файл мог уже вернуть в архив StorageManager, пока БД лежала
+                const auto known = w.exec_params("SELECT id FROM recordings WHERE file_path=$1", m.path);
+                if (!known.empty()) id = known[0][0].as<long long>();
+            }
             if (id == 0)
                 id = w.exec_params(
                           "INSERT INTO recordings (camera_id, started_at, file_path, codec, width, height) "
                           "VALUES (1, to_timestamp($1), $2, $3, $4, $5) RETURNING id",
                           m.started, m.path, m.codec, m.width, m.height)[0][0]
                          .as<long long>();
+            else if (m.ended == 0)
+                w.exec_params("UPDATE recordings SET started_at=to_timestamp($1) WHERE id=$2", m.started, id);
             if (m.ended > 0)
                 w.exec_params(
                     "UPDATE recordings SET started_at=to_timestamp($4), ended_at=to_timestamp($1), "

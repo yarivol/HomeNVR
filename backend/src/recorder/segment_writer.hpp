@@ -1,6 +1,7 @@
 #pragma once
 // Один сегмент архива: MP4-файл + строка в recordings (ТЗ §19, §36).
 // Общий для обоих режимов записи (постоянная / по движению).
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -59,7 +60,11 @@ private:
     int video_idx_ = -1, audio_idx_ = -1;
     int out_audio_ = -1;
     bool started_ = false;
+    bool start_saved_ = false;          // уточнённое начало уже записано в БД
     std::int64_t base_us_ = 0;          // время первого кейфрейма во входном потоке
+    std::int64_t video_end_us_ = 0;     // метка последнего кадра от начала файла
+    double lead_sec_ = 0;
+    std::chrono::steady_clock::time_point opened_{};
     std::vector<std::int64_t> last_dts_;  // по выходным потокам
     int write_errors_ = 0;
 

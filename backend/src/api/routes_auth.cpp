@@ -78,7 +78,7 @@ void register_auth_routes(crow::SimpleApp& app, db::Database& db) {
         if (is_locked(ip))
             return json_error(429, "Слишком много попыток. Попробуйте позже.");
 
-        const auto body = crow::json::load(req.body);
+        const auto body = json_object(req);
         if (!body || !body.has("username") || !body.has("password"))
             return json_error(400, "Укажите имя пользователя и пароль");
 

@@ -55,7 +55,7 @@ function toSpans(recordings: Recording[]): Span[] {
 }
 
 export default function ArchivePage() {
-  const { user, loading } = useAuth();
+  const { user, loading, offline } = useAuth();
   const [day, setDay] = useState("");
   const [recordings, setRecordings] = useState<Recording[] | null>(null);
   const [events, setEvents] = useState<MotionEvent[]>([]);
@@ -123,11 +123,11 @@ export default function ArchivePage() {
     setPreparing(true);
     setPosition(start);
     try {
-      const res = await apiJson<{ url: string; parts: Part[] }>("/api/archive/session", {
+      const res = await apiJson<{ url: string; parts: Part[]; next?: number }>("/api/archive/session", {
         method: "POST",
         body: JSON.stringify({ start: new Date(start).toISOString(), end: new Date(end).toISOString() }),
       });
-      if (request === requestRef.current) setSession({ ...res, end });
+      if (request === requestRef.current) setSession({ ...res, end: res.next ?? end });
     } catch (err) {
       if (request === requestRef.current) setMessage(err instanceof Error ? err.message : "Ошибка");
     } finally {
@@ -150,10 +150,12 @@ export default function ArchivePage() {
     const target = pendingRef.current;
     setViewFrom(target ? Math.floor(target / HOUR) * HOUR : bounds.from);
 
+    let retry: ReturnType<typeof setTimeout> | undefined;
     const refresh = (first: boolean) =>
       load()
         .then((d) => {
           if (!alive || !d) return;
+          setLoadError("");
           setRecordings(d.recordings);
           setEvents(d.events);
           if (first) pendingRef.current = null;
@@ -162,7 +164,9 @@ export default function ArchivePage() {
           }
         })
         .catch((e) => {
-          if (alive && first) setLoadError(e instanceof Error ? e.message : "Ошибка загрузки");
+          if (!alive || !first) return;
+          setLoadError(e instanceof Error ? e.message : "Ошибка загрузки");
+          retry = setTimeout(() => refresh(true), 5000);
         });
     refresh(true);
     // сегодняшний день растёт на глазах
@@ -170,10 +174,11 @@ export default function ArchivePage() {
     return () => {
       alive = false;
       clearInterval(timer);
+      clearTimeout(retry);
     };
   }, [user, bounds, load, play]);
 
-  if (loading || !user || !bounds) return <PageSkeleton />;
+  if (loading || !user || !bounds) return <PageSkeleton offline={offline} />;
 
   const viewTo = zoom === 24 ? bounds.to : viewFrom + zoom * HOUR;
   const clampView = (from: number, hours: number) =>

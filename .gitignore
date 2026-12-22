@@ -33,3 +33,6 @@ CMakeFiles/
 Screenshots/
 vm_watch.ps1
 vm_status.txt
+
+# restore.sh кладёт сюда nginx.conf из бэкапа
+nginx/*.from-backup

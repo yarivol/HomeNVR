@@ -39,7 +39,7 @@ void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::st
             if (has_users(db))
                 return json_error(403, "Система уже настроена");
 
-            const auto body = crow::json::load(req.body);
+            const auto body = json_object(req);
             if (!body || !body.has("username") || !body.has("password"))
                 return json_error(400, "Укажите имя пользователя и пароль");
 
@@ -91,7 +91,9 @@ void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::st
             }
 
             try {
-                db.tx([&](pqxx::work& w) {
+                const bool created = db.tx([&](pqxx::work& w) {
+                    // два запроса одновременно: проверка выше пропустила бы оба
+                    if (!w.exec("SELECT 1 FROM users LIMIT 1").empty()) return false;
                     const auto role = w.exec("SELECT id FROM roles WHERE name = 'ADMIN'");
                     w.exec_params("INSERT INTO users (username, password_hash, role_id) VALUES ($1, $2, $3)",
                                   username, hash, role[0]["id"].as<int>());
@@ -112,7 +114,9 @@ void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::st
                     }
                     w.exec("UPDATE system_settings SET value = 'true', updated_at = now() "
                            "WHERE key = 'setup_completed'");
+                    return true;
                 });
+                if (!created) return json_error(403, "Система уже настроена");
             } catch (const std::exception& e) {
                 spdlog::error("POST /api/setup failed: {}", e.what());
                 return json_error(500, "Внутренняя ошибка сервера");
