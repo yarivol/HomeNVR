@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <opencv2/imgproc.hpp>
 #include <string>
 #include <thread>
@@ -14,6 +15,7 @@
 #include "../src/camera/rtsp_url.hpp"
 #include "../src/common/crypto.hpp"
 #include "../src/common/process.hpp"
+#include "../src/media/archive_range.hpp"
 #include "../src/motion/motion_analyzer.hpp"
 #include "../src/recorder/dts_smoother.hpp"
 
@@ -239,6 +241,32 @@ void test_dts() {
     CHECK(same.shift(5) == 2);
 }
 
+// Файл без строки в базе удаляется, только если видео в нём нет: ошибка здесь стоит архива
+void test_probe_file() {
+    const std::string dir = "/tmp/probe_test_" + std::to_string(getpid());
+    const auto sh = [&](const std::string& cmd) { return std::system(("cd " + dir + " && " + cmd).c_str()) == 0; };
+    std::system(("mkdir -p " + dir).c_str());
+    // так же, как пишет SegmentWriter: фрагментами, без длительности в заголовке
+    CHECK(sh("ffmpeg -v error -f lavfi -i testsrc=s=320x180:r=10:d=12 -f lavfi -i sine=d=12 -c:v libx264 -g 20 "
+             "-c:a aac -movflags +frag_keyframe+empty_moov+default_base_moof+delay_moov ok.mp4"));
+    CHECK(sh("head -c $(($(stat -c %s ok.mp4) * 2 / 3)) ok.mp4 > cut.mp4"));
+    CHECK(sh("head -c 200 ok.mp4 > stub.mp4 && : > empty.mp4"));
+
+    const auto probe = [&](const char* name) {
+        media::VideoInfo info;
+        const int rc = media::probe_file(dir + "/" + name, info, true);
+        return rc == 0 ? info.duration : -1.0;
+    };
+    CHECK(probe("ok.mp4") > 11 && probe("ok.mp4") < 13);
+    CHECK(probe("cut.mp4") > 5 && probe("cut.mp4") < 11);  // отключили питание
+    CHECK(probe("stub.mp4") <= 0);
+    CHECK(probe("empty.mp4") <= 0);
+
+    media::VideoInfo info;
+    CHECK(media::probe_file(dir + "/ok.mp4", info) == 0 && info.format == "h264 320x180 aac 44100/1");
+    std::system(("rm -rf " + dir).c_str());
+}
+
 void test_dates() {
     CHECK(api::valid_date_str("2026-02-28"));
     CHECK(api::valid_date_str("2028-02-29"));
@@ -264,6 +292,7 @@ int main() {
     test_rtsp();
     test_onvif_profiles();
     test_dts();
+    test_probe_file();
     test_crypto();
     test_process();
     test_dates();

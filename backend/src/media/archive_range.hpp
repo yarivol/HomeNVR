@@ -40,11 +40,13 @@ bool render(const ArchiveRange& range, const std::string& list_file,
 
 // Параметры видеофайла. Возвращает 0 или код ошибки FFmpeg
 struct VideoInfo {
-    double duration = 0;
+    double duration = 0;  // только с with_duration, см. probe_file
     std::string codec;
     int width = 0, height = 0;
     std::string format;  // кодек, разрешение и звук одной строкой, для сравнения
 };
-int probe_file(const std::string& path, VideoInfo& info);
+// with_duration считает длительность по кадрам: в заголовке наших файлов её нет, они
+// пишутся фрагментами. 0 в ответе значит, что в файле нет ни одного кадра
+int probe_file(const std::string& path, VideoInfo& info, bool with_duration = false);
 
 }  // namespace media

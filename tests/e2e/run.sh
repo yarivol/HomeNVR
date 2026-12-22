@@ -186,12 +186,17 @@ BEFORE=$(sql "SELECT count(*) FROM recordings")
 check "после бэкапа записано ещё" until_ok 150 sql_ge "SELECT count(*) FROM recordings WHERE ended_at IS NOT NULL" $((BEFORE + 1))
 api -X POST $BASE/api/admin/users -d '{"username":"later","password":"password2","role":"USER"}' >/dev/null
 back find /data/recordings -name '*.mp4' -mmin +0.3 -exec touch -d '-20 min' {} +
+# видео, которого в бэкапе нет: оно обязано уцелеть и вернуться со своей длительностью
+FRESH=$(sql "SELECT file_path FROM recordings WHERE ended_at IS NOT NULL ORDER BY id DESC LIMIT 1")
+FRESH_SEC=$(sql "SELECT round(extract(epoch FROM duration)) FROM recordings WHERE file_path='$FRESH'")
+back touch -d '-20 min' "/data/recordings/$FRESH"
 AGED=$(back find /data/recordings -name '*.mp4' -mmin +10 | wc -l)
 check "restore.sh" bash -c "echo yes | ./scripts/restore.sh data/backups/$BACKUP"
 check "система поднялась после восстановления" until_ok 90 code_is /health 200
 check "вход со старым паролем" login
 check "пользователь, созданный после бэкапа, пропал" sql_is "SELECT count(*) FROM users WHERE username='later'" 0
 check "видео, записанное после бэкапа, вернулось в архив" until_ok 90 sql_ge "SELECT count(*) FROM recordings WHERE ended_at IS NOT NULL" "$AGED"
+check "ролик после бэкапа цел ($FRESH_SEC с)" sql_is "SELECT count(*) FROM recordings WHERE file_path='$FRESH' AND abs(extract(epoch FROM duration) - $FRESH_SEC) < 3" 1
 check "файлы на месте" test "$(back find /data/recordings -name '*.mp4' -mmin +10 | wc -l)" = "$AGED"
 check "время возвращённых записей верное" sql_is "SELECT count(*) FROM recordings WHERE started_at < now() - interval '40 min'" 0
 

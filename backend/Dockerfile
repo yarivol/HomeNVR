@@ -27,6 +27,9 @@ RUN cmake -B build -DCMAKE_BUILD_TYPE=Release \
 # --- Модульные тесты: docker build --target test . ---
 # обычная сборка этот этап пропускает
 FROM build AS test
+# ffmpeg делает ролики для проверки чтения архива
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
 RUN cmake -B build -DHOMENVR_TESTS=ON \
     && cmake --build build -j2 --target unit-tests \
     && build/unit-tests

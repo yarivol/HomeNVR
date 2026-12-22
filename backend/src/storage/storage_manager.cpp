@@ -266,10 +266,11 @@ void StorageManager::adopt_orphan_files() {
             struct stat st {};
             if (stat(it->path().c_str(), &st) != 0) continue;
             media::VideoInfo info;
-            const int rc = media::probe_file(it->path().generic_string(), info);
+            const int rc = media::probe_file(it->path().generic_string(), info, true);
             if (rc == AVERROR_INVALIDDATA || rc == AVERROR_STREAM_NOT_FOUND || rc == AVERROR_EOF ||
                 (rc == 0 && info.duration <= 0)) {
                 fs::remove(it->path(), ec2);  // видео внутри нет
+                spdlog::warn("archive: в файле нет видео, удаляем: {}", rel);
                 ++broken;
                 continue;
             }

@@ -252,7 +252,9 @@ bool MotionDetector::detection_session(const std::string& url) {
     // фактические границы движения (wall clock) — пишутся в БД (H1 аудита):
     // раньше duration всегда = min_event_sec, started_at = «конец минус 3с»
     auto event_first_wall = std::chrono::system_clock::now();
-    auto event_last_motion_wall = event_first_wall;
+    // длительность — по монотонным часам: перевод времени растягивал событие на часы
+    auto event_first = std::chrono::steady_clock::now();
+    auto event_last_motion = event_first;
     auto last_event_end = std::chrono::steady_clock::now() - std::chrono::hours(1);
     int frame_counter = 0;
 
@@ -282,7 +284,7 @@ bool MotionDetector::detection_session(const std::string& url) {
         in_event = false;
         // фактическая длительность движения (без хвоста тишины)
         const double span_sec =
-            std::chrono::duration<double>(event_last_motion_wall - event_first_wall).count();
+            std::chrono::duration<double>(event_last_motion - event_first).count();
         // ТЗ §22 «минимальная длительность события» — фильтр коротких срабатываний
         if (span_sec >= settings_.min_event_sec) {
             // пауза только после настоящего события: иначе случайный блик на
@@ -349,7 +351,7 @@ bool MotionDetector::detection_session(const std::string& url) {
                 in_event = true;
                 event_start = now;
                 event_first_wall = std::chrono::system_clock::now();
-                event_last_motion_wall = event_first_wall;
+                event_first = event_last_motion = now;
                 event_max_score = score;
                 grab_thumb();
                 if (event_fn_) event_fn_("motion.started", "{}");
@@ -366,7 +368,7 @@ bool MotionDetector::detection_session(const std::string& url) {
                 } else {
                     // движение продолжается: обновляем таймер тишины и факт. границу
                     event_start = now;
-                    event_last_motion_wall = std::chrono::system_clock::now();
+                    event_last_motion = now;
                 }
             }
         }

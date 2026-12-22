@@ -20,7 +20,34 @@ namespace media {
 
 constexpr double kMinPartSec = 0.2;
 
-int probe_file(const std::string& path, VideoInfo& info) {
+namespace {
+// Конец последнего видеокадра, сек. Отрицательное — код ошибки чтения
+double video_end(AVFormatContext* ctx, int stream) {
+    // даже один кадр — это уже видео
+    constexpr double kOneFrame = 0.04;
+    AVStream* st = ctx->streams[stream];
+    const double tb = av_q2d(st->time_base);
+    // при открытии ffmpeg проходит все фрагменты, и метки кадров уже известны
+    if (const int n = avformat_index_get_entries_count(st); n > 0)
+        return std::max(kOneFrame, static_cast<double>(avformat_index_get_entry(st, n - 1)->timestamp) * tb);
+
+    AVPacket* pkt = av_packet_alloc();
+    if (!pkt) return AVERROR(ENOMEM);
+    double end = 0;
+    int rc;
+    while ((rc = av_read_frame(ctx, pkt)) >= 0) {
+        if (pkt->stream_index == stream && pkt->dts != AV_NOPTS_VALUE)
+            end = std::max({end, static_cast<double>(pkt->dts) * tb, kOneFrame});
+        av_packet_unref(pkt);
+    }
+    av_packet_free(&pkt);
+    // обрыв в конце файла — обычное дело после отключения питания
+    if (rc == AVERROR_EOF || rc == AVERROR_INVALIDDATA || end > 0) return end;
+    return rc;
+}
+}  // namespace
+
+int probe_file(const std::string& path, VideoInfo& info, bool with_duration) {
     AVFormatContext* ctx = nullptr;
     int rc = avformat_open_input(&ctx, path.c_str(), nullptr, nullptr);
     if (rc < 0) return rc;
@@ -30,7 +57,6 @@ int probe_file(const std::string& path, VideoInfo& info) {
         info.codec = avcodec_get_name(par->codec_id);
         info.width = par->width;
         info.height = par->height;
-        if (ctx->duration != AV_NOPTS_VALUE) info.duration = static_cast<double>(ctx->duration) / AV_TIME_BASE;
         info.format = info.codec + " " + std::to_string(info.width) + "x" + std::to_string(info.height);
         const int a = av_find_best_stream(ctx, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
         if (a >= 0) {
@@ -38,7 +64,9 @@ int probe_file(const std::string& path, VideoInfo& info) {
             info.format += std::string(" ") + avcodec_get_name(ap->codec_id) + " " +
                            std::to_string(ap->sample_rate) + "/" + std::to_string(ap->ch_layout.nb_channels);
         }
-        rc = 0;
+        const double end = with_duration ? video_end(ctx, rc) : 0;
+        info.duration = std::max(0.0, end);
+        rc = end < 0 ? static_cast<int>(end) : 0;
     }
     avformat_close_input(&ctx);
     return rc;
