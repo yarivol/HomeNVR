@@ -19,15 +19,16 @@ struct RangePart {
 struct ArchiveRange {
     std::vector<RangePart> parts;
     std::string codec;     // видеокодек, один на все куски
-    double next_wall = 0;  // дальше камера писала другим кодеком: там начинать новый кусок
+    std::string format;    // и формат целиком, см. VideoInfo
+    double next_wall = 0;  // дальше камера писала в другом формате: там начинать новый кусок
     double duration() const;
     long long bytes() const;  // оценка объёма результата
 };
 
 // Бросает std::invalid_argument, если период некорректен.
 // Отсутствующие и повреждённые файлы пропускаются (ТЗ §56): один битый
-// сегмент не должен валить весь период. H.264 и H.265 в один файл не склеить,
-// поэтому на смене кодека период обрывается, см. next_wall.
+// сегмент не должен валить весь период. Видео с разным кодеком, разрешением или
+// звуком в один файл не склеить: на смене формата период обрывается, см. next_wall.
 ArchiveRange find_range(db::Database& db, const std::string& recordings_path,
                         const std::string& start, const std::string& end);
 
@@ -42,6 +43,7 @@ struct VideoInfo {
     double duration = 0;
     std::string codec;
     int width = 0, height = 0;
+    std::string format;  // кодек, разрешение и звук одной строкой, для сравнения
 };
 int probe_file(const std::string& path, VideoInfo& info);
 

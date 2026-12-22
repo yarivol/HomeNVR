@@ -28,6 +28,13 @@ public:
         std::lock_guard lock(mutex_);
         url_provider_ = std::move(p);
     }
+    // Основной поток: на случай, если суб-поток не открывается
+    void set_main_url_provider(UrlProvider p) {
+        std::lock_guard lock(mutex_);
+        main_url_provider_ = std::move(p);
+    }
+    // true — камера сейчас точно отдаёт поток (данные получает рекордер)
+    void set_camera_alive(std::function<bool()> fn) { camera_alive_ = std::move(fn); }
 
     void start();
     void stop();
@@ -38,7 +45,7 @@ public:
 private:
     void run();
     bool detection_session(const std::string& url);
-    std::string current_url();
+    std::string url_from(const UrlProvider& provider);
     void interruptible_sleep(int seconds);
 
     // Настройки из system_settings (ТЗ §22, §23)
@@ -65,7 +72,8 @@ private:
     std::deque<Event> pending_;  // ещё не попавшие в БД
 
     EventFn event_fn_;
-    UrlProvider url_provider_;
+    UrlProvider url_provider_, main_url_provider_;
+    std::function<bool()> camera_alive_;
 
     std::atomic<bool> running_{false};
     std::atomic<bool> reload_requested_{false};

@@ -159,6 +159,8 @@ bool SegmentWriter::open(AVFormatContext* in, int video_idx, int audio_idx, doub
         fs::remove(full, ec);
         return false;
     }
+    // шаг времени mp4 выбирает при записи заголовка
+    smoother_ = DtsSmoother(av_rescale_q(1, {1, 1}, vs->time_base));
 
     meta_.started = unix_now() - lead_sec;
     meta_.codec = avcodec_get_name(vpar->codec_id);
@@ -240,6 +242,11 @@ bool SegmentWriter::write(const AVPacket* src) {
     pkt->dts = dts - base;
     const int out_index = is_video ? 0 : out_audio_;
     av_packet_rescale_ts(pkt, tb, out_->streams[out_index]->time_base);
+    if (is_video) {
+        const std::int64_t shift = smoother_.shift(pkt->dts);
+        pkt->dts += shift;
+        pkt->pts += shift;
+    }
     const bool ok = write_out(pkt, out_index);
     av_packet_free(&pkt);
     return ok;

@@ -18,6 +18,8 @@ namespace fs = std::filesystem;
 
 namespace media {
 
+constexpr double kMinPartSec = 0.2;
+
 int probe_file(const std::string& path, VideoInfo& info) {
     AVFormatContext* ctx = nullptr;
     int rc = avformat_open_input(&ctx, path.c_str(), nullptr, nullptr);
@@ -29,6 +31,13 @@ int probe_file(const std::string& path, VideoInfo& info) {
         info.width = par->width;
         info.height = par->height;
         if (ctx->duration != AV_NOPTS_VALUE) info.duration = static_cast<double>(ctx->duration) / AV_TIME_BASE;
+        info.format = info.codec + " " + std::to_string(info.width) + "x" + std::to_string(info.height);
+        const int a = av_find_best_stream(ctx, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+        if (a >= 0) {
+            const auto* ap = ctx->streams[a]->codecpar;
+            info.format += std::string(" ") + avcodec_get_name(ap->codec_id) + " " +
+                           std::to_string(ap->sample_rate) + "/" + std::to_string(ap->ch_layout.nb_channels);
+        }
         rc = 0;
     }
     avformat_close_input(&ctx);
@@ -73,7 +82,7 @@ ArchiveRange find_range(db::Database& db, const std::string& recordings_path,
     }
 
     for (auto& p : found) {
-        if (p.out - p.in < 0.2) continue;  // стык соседних сегментов
+        if (p.out - p.in < kMinPartSec) continue;  // стык соседних сегментов
         std::error_code ec;
         const auto size = fs::file_size(p.path, ec);
         // только что открытый сегмент ещё пуст, а после отключения питания
@@ -83,11 +92,17 @@ ArchiveRange find_range(db::Database& db, const std::string& recordings_path,
             spdlog::warn("archive: сегмент отсутствует или повреждён, пропускаем: {}", p.path);
             continue;
         }
-        if (range.parts.empty()) range.codec = info.codec;
-        if (info.codec != range.codec) {
-            range.next_wall = p.wall_start;
-            break;
+        if (!range.parts.empty() && info.format != range.format) {
+            if (p.wall_start - range.parts.front().wall_start >= kMinPartSec) {
+                range.next_wall = p.wall_start;
+                break;
+            }
+            // записи перекрываются, и новая начинается там же, откуда просили: next
+            // указал бы на то же место, и просмотр ходил бы по кругу
+            range.parts.clear();
         }
+        range.codec = info.codec;
+        range.format = info.format;
         p.size = static_cast<long long>(size);
         range.parts.push_back(std::move(p));
     }

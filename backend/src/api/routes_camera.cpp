@@ -13,6 +13,8 @@
 #include "../camera/rtsp_probe.hpp"
 #include "../camera/rtsp_url.hpp"
 #include "../common/crypto.hpp"
+#include "../media/codecs.hpp"
+#include "../stream/live_stream.hpp"
 #include "common.hpp"
 
 namespace api {
@@ -58,13 +60,16 @@ std::string saved_url(db::Database& db, const std::string& key_hex) {
 }  // namespace
 
 void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::string& key_hex,
-                            CameraManager& cam, const std::function<void()>& reload_streams) {
+                            CameraManager& cam, LiveStream& live,
+                            const std::function<void()>& reload_streams) {
     // GET /api/camera — настройки без секретов + текущий статус
-    CROW_ROUTE(app, "/api/camera")([&db, &cam](const crow::request& req) {
+    CROW_ROUTE(app, "/api/camera")([&db, &cam, &live](const crow::request& req) {
         if (!auth::require_user(req, db)) return json_error(401, "Нет авторизации");
 
         crow::json::wvalue res;
         res["status"] = cam.state_str();
+        const std::string unplayable = live.unplayable_codec();
+        if (!unplayable.empty()) res["unplayable_codec"] = media::codec_title(unplayable);
 
         try {
             db.tx([&](pqxx::work& w) {
@@ -244,8 +249,10 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
             if (rtsp_url.empty() && found.main) rtsp_url = found.main->url;
             if (rtsp_url.empty()) rtsp_url = saved_url(db, key_hex);
             if (!rtsp_url.empty()) {
-                const bool ok = rtsp::probe(rtsp::with_credentials(rtsp_url, c.user, c.pass));
+                std::string codec;
+                const bool ok = rtsp::probe(rtsp::with_credentials(rtsp_url, c.user, c.pass), 10, nullptr, &codec);
                 res["rtsp"]["ok"] = ok;
+                if (ok && !media::browser_plays(codec)) res["rtsp"]["unplayable_codec"] = media::codec_title(codec);
                 if (!ok) res["rtsp"]["error"] = "Не удалось подключиться к потоку";
             }
             return crow::response(200, res);
@@ -340,7 +347,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
         res["config"]["quality"] = cfg.quality;
 
         VideoEncoderOptions opts;
-        if (onvif.get_video_encoder_options(profiles.front().token, cfg.token, opts)) {
+        if (onvif.get_video_encoder_options(profiles.front().token, cfg.token, cfg.encoding, opts)) {
             std::vector<crow::json::wvalue> res_list;
             for (const auto& [w, h] : opts.resolutions) {
                 crow::json::wvalue item;
@@ -404,7 +411,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
 
             // валидация по опциям камеры, если она их отдаёт
             VideoEncoderOptions opts;
-            if (onvif.get_video_encoder_options(profiles.front().token, cfg.token, opts)) {
+            if (onvif.get_video_encoder_options(profiles.front().token, cfg.token, cfg.encoding, opts)) {
                 if ((v_w || v_h) && !opts.resolutions.empty()) {
                     bool ok = false;
                     for (const auto& [w, h] : opts.resolutions)

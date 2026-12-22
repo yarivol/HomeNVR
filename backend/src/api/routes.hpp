@@ -12,6 +12,7 @@ class StorageManager;
 class SegmentRecorder;
 class Exporter;
 class MotionDetector;
+class LiveStream;
 
 namespace api {
 
@@ -23,7 +24,8 @@ void register_auth_routes(crow::SimpleApp& app, db::Database& db);
 void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::string& key_hex,
                            const std::function<void()>& reload_streams);
 void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::string& key_hex,
-                            CameraManager& cam, const std::function<void()>& reload_streams);
+                            CameraManager& cam, LiveStream& live,
+                            const std::function<void()>& reload_streams);
 void register_storage_routes(crow::SimpleApp& app, db::Database& db, StorageManager& storage);
 void register_events_routes(crow::SimpleApp& app, db::Database& db,
                             const std::string& thumbnails_path);

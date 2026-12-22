@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Сквозной тест: поднимает настоящую систему (docker compose) с тестовой камерой
-# и проходит путь пользователя, а потом аварии. Около 10 минут без учёта сборки.
+# и проходит путь пользователя, а потом аварии. Около 15 минут без учёта сборки.
 #
 # Запускать на чистой копии репозитория, где нет data/ и работающего HomeNVR:
 #   git clone … /tmp/nvr && cd /tmp/nvr && bash tests/e2e/run.sh
@@ -39,6 +39,13 @@ code_is() { [ "$(code "$BASE$1")" = "$2" ]; }
 sql_is() { [ "$(sql "$1")" = "$2" ]; }
 sql_ge() { [ "$(sql "$1")" -ge "$2" ]; }
 body_has() { api "$BASE$1" | grep -q "$2"; }
+segments() { sql "SELECT count(*) FROM recordings"; }
+# "monotonically" — не битые данные, а округление меток самим ffmpeg при проверке
+decodes() { [ -z "$(back ffmpeg -v error -i "$1" -f null - 2>&1 | grep -v 'monotonically\|repeated')" ]; }
+# сколько кадров слиплось: шаг меньше четверти нормального (12-15 к/с)
+stuck() { back ffprobe -v error -select_streams v -show_entries packet=dts_time -of csv=p=0 "$1" |
+  tr -d , | awk 'NR > 1 && $1 - p < 0.016 { n++ } { p = $1 } END { print n + 0 }'; }
+next_of() { sed -n 's/.*"next":\([0-9]*\).*/\1/p'; }
 finish() {
   if [ $failed -gt 0 ]; then
     echo "--- backend"; docker logs --tail 60 homenvr-backend 2>&1
@@ -68,10 +75,15 @@ check "камера подключена" until_ok 60 status_is camera connected
 check "адреса потоков в базе зашифрованы" sql_is "SELECT count(*) FROM camera_profiles WHERE rtsp_url_encrypted LIKE '%rtsp%'" 0
 api -X PATCH $BASE/api/admin/settings -d '{"segment_duration_sec":60,"motion_min_event_sec":2,"motion_cooldown_sec":5}' >/dev/null
 check "запись идёт" until_ok 60 status_is recording running
+check "ONVIF: варианты настроек только для H.264" grep -q '"fps_max":25' <(api $BASE/api/camera/video)
 check "видео на камере меняется через ONVIF" grep -q '"ok":true' <(api -X PATCH $BASE/api/camera/video -d '{"fps":12,"bitrate_kbps":2048}')
 check "есть закрытый сегмент" until_ok 150 sql_ge "SELECT count(*) FROM recordings WHERE ended_at IS NOT NULL AND duration > interval '50 s'" 1
 FILE=$(sql "SELECT file_path FROM recordings WHERE ended_at IS NOT NULL ORDER BY duration DESC LIMIT 1")
 check "в файле H.264 и AAC (звук камеры G.711)" test "$(back ffprobe -v error -show_entries stream=codec_name -of csv=p=0 "/data/recordings/$FILE" | tr '\n' ' ')" = "h264 aac "
+COUNT=$(segments)
+api -X PATCH $BASE/api/admin/settings -d '{"motion_sensitivity":0.55,"segment_duration_sec":60}' >/dev/null
+sleep 3
+check "настройка движения не прерывает запись" test "$(segments)" = "$COUNT"
 check "событие движения с картинкой" until_ok 90 sql_ge "SELECT count(*) FROM motion_events WHERE thumbnail_path IS NOT NULL AND recording_id IS NOT NULL" 1
 
 echo "=== обход всего API"
@@ -92,8 +104,45 @@ check "архив в fMP4" body_has "$URL" EXT-X-MAP
 # период на стыке кодеков: просмотр обрывается на стыке, скачивание объясняет почему
 T3=$(date -u -d "$T0 -20 sec" +%FT%TZ)
 check "смена кодека: просмотр до стыка" grep -q '"next":' <(api -X POST $BASE/api/archive/session -d "{\"start\":\"$T3\",\"end\":\"$T2\"}")
-check "смена кодека: скачивание объясняет отказ" grep -q 'H.265' <(api -X POST $BASE/api/export -d "{\"start\":\"$T3\",\"end\":\"$T2\"}")
+R=$(api -X POST $BASE/api/export -d "{\"start\":\"$T3\",\"end\":\"$T2\"}")
+ID=$(sed 's/.*"id":\([0-9]*\).*/\1/' <<<"$R")
+check "смена кодека: первый файл до стыка" until_ok 40 body_has "/api/export/$ID" READY
+check "смена кодека: дальше нужен второй файл" test -n "$(next_of <<<"$R")"
+
+echo "=== камера сменила разрешение и звук, кодек прежний"
+api -X PATCH $BASE/api/camera -d '{"rtsp_url":"rtsp://camera:8554/main","rtsp_sub_url":""}' >/dev/null
+sleep 25
+T0=$(date -u +%FT%TZ)
+api -X PATCH $BASE/api/camera -d '{"rtsp_url":"rtsp://camera:8554/other","rtsp_sub_url":""}' >/dev/null
+check "запись 960x540 идёт" until_ok 60 sql_ge "SELECT count(*) FROM recordings WHERE height=540 AND started_at < now() - interval '15 s'" 1
+START=$(date -u -d "$T0 -10 sec" +%FT%TZ) END=$(date -u -d '-3 sec' +%FT%TZ)
+for part in 1 2; do
+  R=$(api -X POST $BASE/api/archive/session -d "{\"start\":\"$START\",\"end\":\"$END\"}")
+  TOKEN=$(sed 's#.*/archive/\([0-9a-f]*\)/.*#\1#' <<<"$R")
+  check "просмотр, кусок $part без битого звука" decodes "/data/hls/$TOKEN/index.m3u8"
+  R=$(api -X POST $BASE/api/export -d "{\"start\":\"$START\",\"end\":\"$END\"}")
+  ID=$(sed 's/.*"id":\([0-9]*\).*/\1/' <<<"$R")
+  until_ok 40 body_has "/api/export/$ID" READY
+  check "скачивание, файл $part без битого звука" decodes "/data/exports/export_$ID.mp4"
+  NEXT=$(next_of <<<"$R")
+  [ $part = 1 ] && START=$(date -u -d "@${NEXT%???}.${NEXT: -3}" +%FT%T.%3NZ)
+done
+check "после стыка период закончился" test -z "$NEXT"
+check "кадры не слипаются после уточнения времени камерой" test "$(stuck "/data/exports/export_$ID.mp4")" = 0
+
+echo "=== второй поток не работает, основной живой"
+EVENTS=$(sql "SELECT count(*) FROM motion_events")
+api -X PATCH $BASE/api/camera -d '{"rtsp_url":"rtsp://camera:8554/main","rtsp_sub_url":"rtsp://camera:8554/nosuch"}' >/dev/null
+check "прямой эфир идёт с основного" until_ok 90 code_is /stream/live/index.m3u8 200
+check "движение ищется в основном" until_ok 150 sql_ge "SELECT count(*) FROM motion_events" $((EVENTS + 1))
+
+echo "=== камера с кодеком, который браузер не играет"
+api -X PATCH $BASE/api/camera -d '{"rtsp_url":"rtsp://camera:8554/old","rtsp_sub_url":""}' >/dev/null
+check "причина видна вместо чёрного экрана" until_ok 60 body_has /api/camera '"unplayable_codec":"MPEG-4"'
+check "проверка камеры тоже предупреждает" grep -q '"unplayable_codec"' <(api -X POST $BASE/api/camera/test -d '{"rtsp_url":"rtsp://camera:8554/old"}')
+check "запись при этом идёт" until_ok 60 sql_ge "SELECT count(*) FROM recordings WHERE codec='mpeg4'" 1
 api -X POST $BASE/api/camera/autodetect -d '{}' >/dev/null
+check "предупреждение снято" until_ok 60 bash -c "! curl -s -b $JAR $BASE/api/camera | grep -q unplayable"
 check "возврат на H.264" until_ok 60 sql_is "SELECT codec FROM recordings ORDER BY id DESC LIMIT 1" h264
 sleep 5
 

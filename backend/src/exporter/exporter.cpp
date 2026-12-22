@@ -68,29 +68,28 @@ void Exporter::stop() {
     if (thread_.joinable()) thread_.join();
 }
 
-long long Exporter::create(const std::string& start_iso, const std::string& end_iso) {
+Exporter::Created Exporter::create(const std::string& start_iso, const std::string& end_iso) {
     // Валидация и создание задачи — приведение типов делает PostgreSQL
     try {
-        return db_.tx([&](pqxx::work& w) {
-            const auto codecs = w.exec_params(
-                "SELECT count(DISTINCT codec) FROM recordings WHERE camera_id=1 "
-                "  AND started_at < $2::timestamptz AND COALESCE(ended_at, now()) > $1::timestamptz",
-                start_iso, end_iso);
-            if (codecs[0][0].as<int>() > 1)
-                throw std::invalid_argument(
-                    "В этом периоде камеру переключали между H.264 и H.265, одним файлом его не скачать. "
-                    "Выберите время до или после переключения");
+        db_.tx([&](pqxx::work& w) {
             const auto r = w.exec_params(
-                "INSERT INTO exports (camera_id, start_time, end_time, status, expires_at) "
-                "SELECT 1, $1::timestamptz, $2::timestamptz, 'QUEUED', now() + interval '1 hour' "
-                "WHERE $2::timestamptz > $1::timestamptz "
-                "  AND $2::timestamptz - $1::timestamptz <= interval '24 hours' "
-                "RETURNING id",
+                "SELECT $2::timestamptz > $1::timestamptz "
+                "  AND $2::timestamptz - $1::timestamptz <= interval '24 hours'",
                 start_iso, end_iso);
-            if (r.empty())
+            if (!r[0][0].as<bool>())
                 throw std::invalid_argument("Конец должен быть позже начала, период не больше суток");
-            return r[0]["id"].as<long long>();
         });
+        const double next = media::find_range(db_, recordings_path_, start_iso, end_iso).next_wall;
+        const auto id = db_.tx([&](pqxx::work& w) {
+            return w.exec_params(
+                        "INSERT INTO exports (camera_id, start_time, end_time, status, expires_at) "
+                        "VALUES (1, $1::timestamptz, "
+                        "  CASE WHEN $3::float8 > 0 THEN to_timestamp($3::float8) ELSE $2::timestamptz END, "
+                        "  'QUEUED', now() + interval '1 hour') RETURNING id",
+                        start_iso, end_iso, next)[0][0]
+                .as<long long>();
+        });
+        return {id, next};
     } catch (const pqxx::data_exception&) {
         throw std::invalid_argument("Некорректный период времени");
     }

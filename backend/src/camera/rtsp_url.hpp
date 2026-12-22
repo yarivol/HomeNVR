@@ -51,4 +51,23 @@ inline std::string with_credentials(const std::string& url, const std::string& u
            url.substr(scheme + 3);
 }
 
+// "http://10.0.0.5:8899/x" -> "10.0.0.5:8899"
+inline std::string authority(const std::string& url) {
+    const auto scheme = url.find("://");
+    if (scheme == std::string::npos) return "";
+    const auto at = userinfo_end(url);
+    const auto from = at == std::string::npos ? scheme + 3 : at + 1;
+    return url.substr(from, url.find_first_of("/?", from) - from);
+}
+
+// Тот же адрес на другом хосте; порт остаётся
+inline std::string with_host(const std::string& url, const std::string& host) {
+    const std::string old = authority(url);
+    if (old.empty()) return url;
+    const auto from = url.find(old, url.find("://") + 3);
+    const auto port = old.rfind(':');
+    return url.substr(0, from) + host + (port == std::string::npos ? "" : old.substr(port)) +
+           url.substr(from + old.size());
+}
+
 }  // namespace rtsp

@@ -23,6 +23,43 @@ namespace {
 constexpr int kReconnectSec = 10;
 constexpr int kThumbWidth = 480;       // превью события (ТЗ §26)
 constexpr size_t kMaxPending = 1000;    // событий в памяти, пока БД недоступна
+// столько раз подряд не открылся суб-поток при живом основном — смотрим основной
+constexpr int kSubTries = 2;
+constexpr auto kBriefSession = std::chrono::seconds(30);
+
+// Уменьшенная копия кадра. Контекст пересоздаётся, только если камера сменила
+// размер или формат: со старым контекстом это чтение чужой памяти.
+// sws_getCachedContext для этого не годится: форматы YUVJ (полный диапазон яркости,
+// обычное дело у камер) он внутри подменяет и строит контекст заново на каждый кадр.
+class Scaler {
+public:
+    explicit Scaler(AVPixelFormat to) : to_(to) {}
+    ~Scaler() { sws_freeContext(ctx_); }
+    Scaler(const Scaler&) = delete;
+    Scaler& operator=(const Scaler&) = delete;
+
+    bool scale(const AVFrame* f, cv::Mat& out) {
+        if (!ctx_ || f->width != w_ || f->height != h_ || f->format != format_ || out.size() != size_) {
+            sws_freeContext(ctx_);
+            w_ = f->width;
+            h_ = f->height;
+            format_ = f->format;
+            size_ = out.size();
+            ctx_ = sws_getContext(w_, h_, static_cast<AVPixelFormat>(format_), size_.width, size_.height, to_,
+                                  SWS_BILINEAR, nullptr, nullptr, nullptr);
+        }
+        if (!ctx_) return false;
+        std::uint8_t* dst[1] = {out.data};
+        const int stride[1] = {static_cast<int>(out.step)};
+        return sws_scale(ctx_, f->data, f->linesize, 0, f->height, dst, stride) > 0;
+    }
+
+private:
+    AVPixelFormat to_;
+    SwsContext* ctx_ = nullptr;
+    int w_ = 0, h_ = 0, format_ = -1;
+    cv::Size size_;
+};
 }  // namespace
 
 MotionDetector::MotionDetector(db::Database& db, std::string thumbnails_path)
@@ -81,11 +118,11 @@ void MotionDetector::load_settings() {
     }
 }
 
-std::string MotionDetector::current_url() {
+std::string MotionDetector::url_from(const UrlProvider& provider) {
     std::lock_guard lock(mutex_);
-    if (!url_provider_) return "";
+    if (!provider) return "";
     try {
-        return url_provider_();
+        return provider();
     } catch (const std::exception& e) {
         spdlog::error("motion url provider failed: {}", e.what());
         return "";
@@ -122,28 +159,43 @@ void MotionDetector::save_pending() {
 }
 
 void MotionDetector::run() {
+    int sub_fails = 0;
     while (running_) {
-        reload_requested_ = false;
+        if (reload_requested_.exchange(false)) sub_fails = 0;
         save_pending();
 
         if (!enabled()) {
             interruptible_sleep(5);
             continue;
         }
-        const std::string url = current_url();
+        std::string url = url_from(url_provider_);
         if (url.empty()) {
             interruptible_sleep(5);
             continue;
         }
+        // Суб-поток в камере выключен или адрес неверный, а основной идёт:
+        // иначе детектор молчал бы вечно, а запись по движению не включалась
+        if (sub_fails >= kSubTries) {
+            sub_fails = 0;  // оборвётся и основной — снова начнём с суб-потока
+            const std::string main = url_from(main_url_provider_);
+            if (!main.empty() && main != url) {
+                spdlog::warn("motion: суб-поток не открывается, смотрим основной");
+                url = main;
+            }
+        }
 
         bool ok = false;
+        const auto started = std::chrono::steady_clock::now();
         try {
             ok = detection_session(url);
         } catch (const std::exception& e) {  // OpenCV бросает cv::Exception
             spdlog::error("motion: {}", e.what());
             if (event_fn_) event_fn_("motion.ended", "{\"score\":0}");
         }
-        if (!ok) interruptible_sleep(kReconnectSec);
+        if (ok) continue;
+        const bool brief = std::chrono::steady_clock::now() - started < kBriefSession;
+        sub_fails = brief && camera_alive_ && camera_alive_() ? sub_fails + 1 : 0;
+        interruptible_sleep(kReconnectSec);
     }
 }
 
@@ -186,10 +238,8 @@ bool MotionDetector::detection_session(const std::string& url) {
         return false;
     }
 
-    // Контексты создаются по фактическому кадру: камера может сменить
-    // разрешение на лету, со старым контекстом это чтение чужой памяти
-    SwsContext* sws = nullptr;        // -> серый 320x180 для анализа
-    SwsContext* sws_thumb = nullptr;  // -> цветной кадр для превью
+    Scaler to_gray(AV_PIX_FMT_GRAY8);   // -> серый 320x180 для анализа
+    Scaler to_thumb(AV_PIX_FMT_BGR24);  // -> цветной кадр для превью
 
     spdlog::info("motion detection running");
 
@@ -222,14 +272,8 @@ bool MotionDetector::detection_session(const std::string& url) {
     auto grab_thumb = [&]() {
         const int w = kThumbWidth;
         const int h = std::max(2, frame->height * w / std::max(1, frame->width)) & ~1;
-        sws_thumb = sws_getCachedContext(sws_thumb, frame->width, frame->height,
-                                         static_cast<AVPixelFormat>(frame->format), w, h,
-                                         AV_PIX_FMT_BGR24, SWS_BILINEAR, nullptr, nullptr, nullptr);
-        if (!sws_thumb) return;
-        best_frame.create(h, w, CV_8UC3);
-        std::uint8_t* dst[1] = {best_frame.data};
-        const int stride[1] = {static_cast<int>(best_frame.step)};
-        sws_scale(sws_thumb, frame->data, frame->linesize, 0, frame->height, dst, stride);
+        cv::Mat thumb(h, w, CV_8UC3);
+        if (to_thumb.scale(frame, thumb)) best_frame = thumb;
     };
 
     // Конец события: сохранить (если длилось достаточно) и сообщить рекордеру.
@@ -296,14 +340,7 @@ bool MotionDetector::detection_session(const std::string& url) {
             }
 
             cv::Mat gray(MotionAnalyzer::kHeight, MotionAnalyzer::kWidth, CV_8UC1);
-            auto* dst = gray.data;
-            int dst_stride = gray.step;
-            sws = sws_getCachedContext(sws, frame->width, frame->height,
-                                       static_cast<AVPixelFormat>(frame->format),
-                                       MotionAnalyzer::kWidth, MotionAnalyzer::kHeight, AV_PIX_FMT_GRAY8,
-                                       SWS_BILINEAR, nullptr, nullptr, nullptr);
-            if (!sws) continue;
-            sws_scale(sws, frame->data, frame->linesize, 0, frame->height, &dst, &dst_stride);
+            if (!to_gray.scale(frame, gray)) continue;
             const double score = analyzer.feed(gray);  // 0..1
             const auto now = std::chrono::steady_clock::now();
             const auto since_last = std::chrono::duration<double>(now - last_event_end).count();
@@ -342,8 +379,6 @@ bool MotionDetector::detection_session(const std::string& url) {
 
     av_packet_free(&pkt);
     av_frame_free(&frame);
-    sws_freeContext(sws);
-    sws_freeContext(sws_thumb);
     avcodec_free_context(&dec);
     avformat_close_input(&in);
     return stream_ok;

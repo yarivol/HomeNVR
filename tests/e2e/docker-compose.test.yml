@@ -10,7 +10,6 @@ services:
     container_name: homenvr-test-onvif
     command: python -u /onvif_camera.py
     environment:
-      ONVIF_HOST: onvif
       RTSP_HOST: camera
     volumes:
       - ./tests/e2e/onvif_camera.py:/onvif_camera.py:ro

@@ -10,10 +10,12 @@
 #include <thread>
 
 #include "../src/api/common.hpp"
+#include "../src/camera/onvif_client.hpp"
 #include "../src/camera/rtsp_url.hpp"
 #include "../src/common/crypto.hpp"
 #include "../src/common/process.hpp"
 #include "../src/motion/motion_analyzer.hpp"
+#include "../src/recorder/dts_smoother.hpp"
 
 namespace {
 int failed = 0, passed = 0;
@@ -186,6 +188,57 @@ void test_process() {
     CHECK(getpid() > 0);
 }
 
+void test_onvif_profiles() {
+    CHECK(rtsp::authority("http://10.0.0.5:8899/onvif") == "10.0.0.5:8899");
+    CHECK(rtsp::authority("rtsp://u:p@cam/live") == "cam");
+    CHECK(rtsp::authority("rtsp://cam?x=1") == "cam");
+    CHECK(rtsp::authority("cam/live").empty());
+    CHECK(rtsp::with_host("rtsp://192.168.1.10:554/a/192.168.1.10", "10.0.0.5") ==
+          "rtsp://10.0.0.5:554/a/192.168.1.10");
+    CHECK(rtsp::with_host("rtsp://u:p@old/live?ch=1", "new") == "rtsp://u:p@new/live?ch=1");
+
+    const auto order = [](std::vector<OnvifProfile> p) {
+        arrange_profiles(p);
+        std::string s;
+        for (const auto& x : p) s += x.token;
+        return s;
+    };
+    const OnvifProfile big{"", "B", "", "H264", 2560, 1440}, small{"", "S", "", "H264", 640, 360},
+        jpeg{"", "J", "", "JPEG", 320, 240}, huge_jpeg{"", "H", "", "JPEG", 4000, 3000},
+        empty{"", "E", "", "", 0, 0};
+    CHECK(order({small, big}) == "BS");
+    CHECK(order({jpeg, small, empty, big, huge_jpeg}) == "BS");  // MJPEG и пустые не годятся
+    CHECK(order({jpeg}) == "J");                                 // но лучше, чем ничего
+    CHECK(order({empty}) == "E");
+    CHECK(order({}).empty());
+}
+
+void test_dts() {
+    // ровный поток не меняется
+    DtsSmoother even(90000);
+    bool untouched = true;
+    for (int i = 0; i < 50; ++i) untouched &= even.shift(i * 6000) == 0;
+    CHECK(untouched);
+
+    // прыжок назад на полсекунды: метки растут, кадры не слипаются, время догоняется
+    DtsSmoother s(90000);
+    std::int64_t last = -1, min_gap = 1 << 30, shift = 0;
+    for (int i = 0; i < 60; ++i) {
+        const std::int64_t dts = i * 6000 - (i >= 20 ? 45000 : 0);
+        shift = s.shift(dts);
+        if (i) min_gap = std::min(min_gap, dts + shift - last);
+        last = dts + shift;
+    }
+    CHECK(min_gap >= 3000);
+    CHECK(shift == 0);
+
+    // одинаковые метки подряд
+    DtsSmoother same(1000);
+    same.shift(5);
+    CHECK(same.shift(5) == 1);
+    CHECK(same.shift(5) == 2);
+}
+
 void test_dates() {
     CHECK(api::valid_date_str("2026-02-28"));
     CHECK(api::valid_date_str("2028-02-29"));
@@ -209,6 +262,8 @@ void test_dates() {
 int main() {
     test_motion();
     test_rtsp();
+    test_onvif_profiles();
+    test_dts();
     test_crypto();
     test_process();
     test_dates();

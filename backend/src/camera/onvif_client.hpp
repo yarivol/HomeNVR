@@ -15,9 +15,14 @@ struct OnvifProfile {
     std::string name;
     std::string token;
     std::string vec_token;   // token VideoEncoderConfiguration этого профиля
+    std::string encoding;    // H264 / JPEG / MPEG4; H.265 старые камеры не указывают
     int width = 0;
     int height = 0;
 };
+
+// Оставляет профили, которые годятся для записи и просмотра, самый крупный первым.
+// Камеры отдают их в любом порядке, вперемешку с MJPEG и профилями без видео.
+void arrange_profiles(std::vector<OnvifProfile>& profiles);
 
 // Текущая конфигурация видеокодировщика (ТЗ §29, §45)
 struct VideoEncoderConfig {
@@ -52,7 +57,7 @@ public:
     // set — шлёт ПОЛНУЮ конфигурацию (ONVIF требует), изменённые поля подставлены.
     bool get_video_encoder_config(const std::string& profile_token, VideoEncoderConfig& out);
     bool get_video_encoder_options(const std::string& profile_token, const std::string& config_token,
-                                   VideoEncoderOptions& out);
+                                   const std::string& encoding, VideoEncoderOptions& out);
     bool set_video_encoder_config(const VideoEncoderConfig& cfg);
 
 private:
@@ -61,6 +66,10 @@ private:
     // HTTP POST готового конверта
     std::string send(const std::string& url, const std::string& envelope);
     void sync_clock();
+    // Камера может сообщать о себе адрес, по которому её не достать (сменился IP,
+    // проброшен порт). Хост из настроек точно рабочий, поэтому он пробуется первым
+    std::string pick_media_url(const std::string& reported);
+    std::string pick_stream_url(const std::string& reported) const;
     // URL media-сервиса из GetCapabilities (кэшируется)
     bool resolve_media_url();
     std::string build_envelope(const std::string& body) const;

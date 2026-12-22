@@ -12,6 +12,7 @@
 #include "../auth/session.hpp"
 #include "../exporter/exporter.hpp"
 #include "../media/archive_range.hpp"
+#include "../media/codecs.hpp"
 #include "common.hpp"
 
 namespace api {
@@ -117,7 +118,8 @@ void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& ex
     // POST /api/archive/session {start, end} — HLS-плейлист периода (ТЗ §73.2).
     // ISO 8601: "2026-09-30T18:30:00+03:00". Ответ: url и parts — какому моменту
     // реального времени (at, мс) соответствует секунда плеера (offset).
-    // next — с какого момента просить следующий кусок, если период оборван сменой кодека
+    // next — с какого момента просить следующий кусок, если период оборван
+    // сменой формата (кодек, разрешение, звук)
     CROW_ROUTE(app, "/api/archive/session").methods(crow::HTTPMethod::POST)(
         [&db, &hls_path, &recordings_path](const crow::request& req) {
             if (!auth::require_user(req, db)) return json_error(401, "Нет авторизации");
@@ -144,6 +146,9 @@ void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& ex
                 return json_error(500, "Внутренняя ошибка сервера");
             }
             if (range.parts.empty()) return json_error(404, "Записи за этот период не найдены");
+            if (!media::browser_plays(range.codec))
+                return json_error(400, "Записи в формате " + media::codec_title(range.codec) +
+                                           " браузер не играет, их можно только скачать");
             // сессия — копия видео на диске; длинные периоды плеер берёт кусками
             if (range.duration() > kMaxSessionSec)
                 return json_error(400, "Период для просмотра слишком длинный (максимум 2 часа)");
@@ -183,7 +188,8 @@ void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& ex
             return crow::response(200, res);
         });
 
-    // POST /api/export {start, end} — задача на скачивание MP4 (ТЗ §15)
+    // POST /api/export {start, end} — задача на скачивание MP4 (ТЗ §15).
+    // next — как у архива: файл кончается на смене формата, остальное просить отсюда
     CROW_ROUTE(app, "/api/export").methods(crow::HTTPMethod::POST)(
         [&db, &exporter](const crow::request& req) {
             if (!auth::require_user(req, db)) return json_error(401, "Нет авторизации");
@@ -203,11 +209,12 @@ void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& ex
                 return json_error(400, "Некорректный период времени");
 
             try {
-                const long long id = exporter.create(start, end);
+                const auto [id, next] = exporter.create(start, end);
                 spdlog::info("export #{} создан: {} .. {}", id, start, end);
                 crow::json::wvalue res;
                 res["id"] = id;
                 res["status"] = "QUEUED";
+                if (next > 0) res["next"] = static_cast<std::int64_t>(next * 1000);
                 return crow::response(200, res);
             } catch (const std::invalid_argument& e) {
                 return json_error(400, e.what());

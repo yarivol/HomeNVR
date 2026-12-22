@@ -4,6 +4,7 @@
 import HlsPlayer from "@/components/HlsPlayer";
 import { PageSkeleton } from "@/components/Skeleton";
 import { apiJson } from "@/lib/api";
+import { unplayableText } from "@/lib/cameraTest";
 import { hm, localDay } from "@/lib/time";
 import type { CameraInfo, MotionEvent } from "@/lib/types";
 import { useAuth, clearAuthCache } from "@/lib/useAuth";
@@ -133,11 +134,11 @@ export default function HomePage() {
 
       {!camera ? (
         <div className="skeleton aspect-video rounded-2xl" />
-      ) : camera.configured && camera.enabled !== false && camera.status === "connected" ? (
+      ) : camera.configured && camera.enabled !== false && camera.status === "connected" && !camera.unplayable_codec ? (
         <HlsPlayer src="/stream/live/index.m3u8" live />
       ) : (
         <div className="flex aspect-video flex-col items-center justify-center gap-2 rounded-2xl bg-neutral-200 p-6 text-center text-neutral-500">
-          <span>{status?.text}</span>
+          <span>{camera.unplayable_codec ? unplayableText(camera.unplayable_codec) : status?.text}</span>
           {!camera.configured && user.role === "ADMIN" && (
             <Link href="/admin" className="text-neutral-900 underline underline-offset-2">Настроить камеру</Link>
           )}

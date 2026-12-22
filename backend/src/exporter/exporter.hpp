@@ -29,8 +29,13 @@ public:
     void start();
     void stop();
 
-    // Создаёт задачу экспорта, возвращает id. Бросает std::invalid_argument.
-    long long create(const std::string& start_iso, const std::string& end_iso);
+    struct Created {
+        long long id;
+        double next_wall;  // >0: файл заканчивается на смене формата, дальше нужен ещё один
+    };
+
+    // Создаёт задачу экспорта. Бросает std::invalid_argument.
+    Created create(const std::string& start_iso, const std::string& end_iso);
     std::optional<ExportInfo> get(long long id);
 
 private:

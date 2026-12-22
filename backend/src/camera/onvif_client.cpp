@@ -13,6 +13,7 @@
 #include <sstream>
 
 #include "../common/crypto.hpp"
+#include "rtsp_url.hpp"
 
 namespace {
 
@@ -47,6 +48,7 @@ std::string node_text(pugi::xml_node root, const char* local_name) {
 }
 
 constexpr const char* kMediaNs = "http://www.onvif.org/ver10/media/wsdl";
+constexpr const char* kGetProfiles = "<trt:GetProfiles xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\"/>";
 
 size_t curl_write(char* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* out = static_cast<std::string*>(userdata);
@@ -72,7 +74,32 @@ std::string xml_escape(const std::string& s) {
     return out;
 }
 
+bool can_connect(const std::string& host_port) {
+    CURL* curl = curl_easy_init();
+    if (!curl) return false;
+    curl_easy_setopt(curl, CURLOPT_URL, ("http://" + host_port).c_str());
+    curl_easy_setopt(curl, CURLOPT_CONNECT_ONLY, 1L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 3L);
+    const bool ok = curl_easy_perform(curl) == CURLE_OK;
+    curl_easy_cleanup(curl);
+    return ok;
+}
+
 }  // namespace
+
+void arrange_profiles(std::vector<OnvifProfile>& profiles) {
+    // если подходящих не осталось, лучше взять хоть что-то
+    const auto keep = [&](auto&& good) {
+        if (std::any_of(profiles.begin(), profiles.end(), good))
+            std::erase_if(profiles, [&](const OnvifProfile& p) { return !good(p); });
+    };
+    keep([](const OnvifProfile& p) { return p.width > 0 && p.height > 0; });
+    keep([](const OnvifProfile& p) { return p.encoding != "JPEG" && p.encoding != "MPEG4"; });
+    std::stable_sort(profiles.begin(), profiles.end(), [](const OnvifProfile& a, const OnvifProfile& b) {
+        return a.width * a.height > b.width * b.height;
+    });
+}
 
 OnvifClient::OnvifClient(std::string ip, int port, std::string username, std::string password)
     : ip_(std::move(ip)),
@@ -99,7 +126,7 @@ bool OnvifClient::get_device_information(OnvifDeviceInfo& out) {
 bool OnvifClient::get_profiles(std::vector<OnvifProfile>& out) {
     if (!resolve_media_url()) return false;
 
-    const std::string resp = request(media_url_, "<trt:GetProfiles xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\"/>");
+    const std::string resp = request(media_url_, kGetProfiles);
     if (resp.empty()) return false;
 
     pugi::xml_document doc;
@@ -109,18 +136,17 @@ bool OnvifClient::get_profiles(std::vector<OnvifProfile>& out) {
         OnvifProfile p;
         p.name  = node_text(profile, "Name");
         p.token = profile.attribute("token").value();
-        if (auto vec = find_node(profile, "VideoEncoderConfiguration"))
+        if (auto vec = find_node(profile, "VideoEncoderConfiguration")) {
             p.vec_token = vec.attribute("token").value();
+            p.encoding = node_text(vec, "Encoding");
+        }
         if (auto res = find_node(profile, "Resolution")) {
             p.width  = find_node(res, "Width").text().as_int();
             p.height = find_node(res, "Height").text().as_int();
         }
         out.push_back(std::move(p));
     }
-    // порядок профилей у камер произвольный — ставим основной (самый крупный) первым
-    std::stable_sort(out.begin(), out.end(), [](const OnvifProfile& a, const OnvifProfile& b) {
-        return a.width * a.height > b.width * b.height;
-    });
+    arrange_profiles(out);
     spdlog::info("onvif profiles: {}", out.size());
     return !out.empty();
 }
@@ -145,7 +171,7 @@ bool OnvifClient::get_stream_uri(const std::string& profile_token, std::string& 
     pugi::xml_document doc;
     if (!doc.load_string(resp.c_str())) return false;
 
-    out_uri = node_text(doc, "Uri");
+    out_uri = pick_stream_url(node_text(doc, "Uri"));
     return !out_uri.empty();
 }
 
@@ -207,7 +233,7 @@ bool OnvifClient::get_video_encoder_config(const std::string& profile_token, Vid
 
 bool OnvifClient::get_video_encoder_options(const std::string& profile_token,
                                             const std::string& config_token,
-                                            VideoEncoderOptions& out) {
+                                            const std::string& encoding, VideoEncoderOptions& out) {
     if (!resolve_media_url()) return false;
 
     const std::string body =
@@ -222,24 +248,36 @@ bool OnvifClient::get_video_encoder_options(const std::string& profile_token,
     pugi::xml_document doc;
     if (!doc.load_string(resp.c_str())) return false;
 
+    // Варианты перечислены отдельно для каждого кодека, и первым идёт JPEG: без
+    // разбора по кодеку предлагались бы чужие разрешения и частота. Битрейт лежит
+    // во втором блоке с тем же именем, внутри Extension
+    std::vector<pugi::xml_node> sections;
+    if (!encoding.empty()) sections = find_all(doc, encoding.c_str());
+    if (sections.empty()) sections.push_back(doc);
+
     // поддерживаемые разрешения
-    for (auto& res : find_all(doc, "ResolutionsAvailable")) {
-        const int w = find_node(res, "Width").text().as_int();
-        const int h = find_node(res, "Height").text().as_int();
-        if (w > 0 && h > 0) out.resolutions.emplace_back(w, h);
-    }
+    for (const auto& section : sections)
+        for (auto& res : find_all(section, "ResolutionsAvailable")) {
+            const std::pair size{find_node(res, "Width").text().as_int(), find_node(res, "Height").text().as_int()};
+            if (size.first > 0 && size.second > 0 &&
+                std::find(out.resolutions.begin(), out.resolutions.end(), size) == out.resolutions.end())
+                out.resolutions.push_back(size);
+        }
     // диапазоны FPS / битрейта / качества (IntRange: Min/Max)
     auto range = [&](const char* name) -> std::pair<int, int> {
-        if (auto fr = find_node(doc, name))
-            return {find_node(fr, "Min").text().as_int(), find_node(fr, "Max").text().as_int()};
+        for (const auto& section : sections)
+            if (auto fr = find_node(section, name))
+                return {find_node(fr, "Min").text().as_int(), find_node(fr, "Max").text().as_int()};
         return {0, 0};
     };
     const auto fps_r = range("FrameRateRange");
     out.fps_min = fps_r.first; out.fps_max = fps_r.second;
     const auto br_r = range("BitrateRange");
     out.bitrate_min = br_r.first; out.bitrate_max = br_r.second;
-    const auto q_r = range("QualityRange");
-    out.quality_min = q_r.first; out.quality_max = q_r.second;
+    if (auto q = find_node(doc, "QualityRange")) {  // общий для всех кодеков
+        out.quality_min = find_node(q, "Min").text().as_int();
+        out.quality_max = find_node(q, "Max").text().as_int();
+    }
 
     return !out.resolutions.empty() || out.fps_max > 0;
 }
@@ -304,7 +342,30 @@ bool OnvifClient::resolve_media_url() {
         media_url_ = "http://" + ip_ + ":" + std::to_string(port_) + "/onvif/media_service";
         spdlog::warn("onvif: capabilities empty, fallback media url");
     }
+    media_url_ = pick_media_url(media_url_);
     return true;
+}
+
+std::string OnvifClient::pick_media_url(const std::string& reported) {
+    const std::string at = rtsp::authority(reported);
+    if (at.empty() || at.substr(0, at.rfind(':')) == ip_) return reported;
+
+    const std::string own = rtsp::with_host(reported, ip_);
+    std::string forwarded = own;  // порт снаружи может быть другим
+    const std::string own_at = rtsp::authority(own);
+    forwarded.replace(forwarded.find(own_at), own_at.size(), ip_ + ":" + std::to_string(port_));
+    // открытого порта мало: за ним может оказаться роутер. Нужен ответ камеры
+    for (const auto& url : {forwarded, own})
+        if (request(url, kGetProfiles).find("GetProfilesResponse") != std::string::npos) return url;
+    return reported;
+}
+
+std::string OnvifClient::pick_stream_url(const std::string& reported) const {
+    const std::string at = rtsp::authority(reported);
+    const auto colon = at.rfind(':');
+    if (at.empty() || at.substr(0, colon) == ip_) return reported;
+    const std::string port = colon == std::string::npos ? ":554" : at.substr(colon);
+    return can_connect(ip_ + port) ? rtsp::with_host(reported, ip_) : reported;
 }
 
 // Камеры отвергают запросы, если их часы расходятся с нашими (а у камеры без

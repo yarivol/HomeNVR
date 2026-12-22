@@ -3,6 +3,8 @@
 Придирается к тому, на чём спотыкались настоящие камеры: проверяет WS-Security
 (с часами, уехавшими на два часа), пространства имён XML и то, что настройки
 меняют у основного потока, хотя в списке профилей первым идёт дополнительный.
+Среди профилей есть MJPEG и профиль без видео, а адрес media-сервиса она сообщает
+неверный, как камера со сменившимся IP.
 """
 import base64
 import datetime as dt
@@ -11,7 +13,7 @@ import os
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-HOST = os.environ.get("ONVIF_HOST", "127.0.0.1")
+STALE_HOST = "192.0.2.1"  # адрес из документации, по нему никто не ответит
 RTSP = os.environ.get("RTSP_HOST", "127.0.0.1")
 PORT = 8899
 USER, PASSWORD = "cam", "p@ss#1&x"
@@ -38,18 +40,18 @@ def envelope(body):
     ).encode()
 
 
-def encoder(tag, token, w, h):
+def encoder(tag, token, w, h, codec="H264"):
     return (
-        f'<{tag} token="{token}"><tt:Name>v</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>H264</tt:Encoding>'
+        f'<{tag} token="{token}"><tt:Name>v</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>{codec}</tt:Encoding>'
         f"<tt:Resolution><tt:Width>{w}</tt:Width><tt:Height>{h}</tt:Height></tt:Resolution><tt:Quality>4.5</tt:Quality>"
         f"<tt:RateControl><tt:FrameRateLimit>{video['fps']}</tt:FrameRateLimit><tt:EncodingInterval>1</tt:EncodingInterval>"
         f"<tt:BitrateLimit>{video['kbps']}</tt:BitrateLimit></tt:RateControl></{tag}>"
     )
 
 
-def profile(token, config, w, h):
+def profile(token, config, w, h, codec="H264"):
     return f'<trt:Profiles token="{token}"><tt:Name>{token}</tt:Name>' + encoder(
-        "tt:VideoEncoderConfiguration", config, w, h) + "</trt:Profiles>"
+        "tt:VideoEncoderConfiguration", config, w, h, codec) + "</trt:Profiles>"
 
 
 def authorized(root):
@@ -79,13 +81,15 @@ def answer(name, op):
     if name == "GetDeviceInformation":
         return "<tds:GetDeviceInformationResponse><tds:Manufacturer>Test</tds:Manufacturer><tds:Model>Cam1</tds:Model></tds:GetDeviceInformationResponse>"
     if name == "GetCapabilities":
-        return (f"<tds:GetCapabilitiesResponse><tds:Capabilities><tt:Media><tt:XAddr>http://{HOST}:{PORT}/onvif/media</tt:XAddr>"
+        return (f"<tds:GetCapabilitiesResponse><tds:Capabilities><tt:Media><tt:XAddr>http://{STALE_HOST}:{PORT}/onvif/media</tt:XAddr>"
                 "</tt:Media></tds:Capabilities></tds:GetCapabilitiesResponse>")
     if name == "GetProfiles":
-        return ("<trt:GetProfilesResponse>" + profile("P2", "V2", 640, 360)
+        return ("<trt:GetProfilesResponse>" + profile("P0", "V0", 320, 180, "JPEG")
+                + '<trt:Profiles token="PM"><tt:Name>metadata</tt:Name></trt:Profiles>'
+                + profile("P2", "V2", 640, 360)
                 + profile("P1", "V1", video["w"], video["h"]) + "</trt:GetProfilesResponse>")
     if name == "GetStreamUri":
-        path = "main" if op.findtext(TRT + "ProfileToken") == "P1" else "sub"
+        path = {"P1": "main", "P2": "sub"}.get(op.findtext(TRT + "ProfileToken"), "nosuch")
         return (f"<trt:GetStreamUriResponse><trt:MediaUri><tt:Uri>rtsp://{RTSP}:8554/{path}</tt:Uri></trt:MediaUri>"
                 "</trt:GetStreamUriResponse>")
     if name == "GetVideoEncoderConfigurations":
@@ -94,7 +98,9 @@ def answer(name, op):
     if name == "GetVideoEncoderConfigurationOptions":
         sizes = "".join(f"<tt:ResolutionsAvailable><tt:Width>{w}</tt:Width><tt:Height>{h}</tt:Height></tt:ResolutionsAvailable>"
                         for w, h in ((1920, 1080), (1280, 720)))
-        return ("<trt:GetVideoEncoderConfigurationOptionsResponse><trt:Options><tt:H264>" + sizes
+        return ("<trt:GetVideoEncoderConfigurationOptionsResponse><trt:Options>"
+                "<tt:JPEG><tt:ResolutionsAvailable><tt:Width>320</tt:Width><tt:Height>180</tt:Height></tt:ResolutionsAvailable>"
+                "<tt:FrameRateRange><tt:Min>1</tt:Min><tt:Max>5</tt:Max></tt:FrameRateRange></tt:JPEG><tt:H264>" + sizes
                 + "<tt:FrameRateRange><tt:Min>1</tt:Min><tt:Max>25</tt:Max></tt:FrameRateRange></tt:H264></trt:Options>"
                 "</trt:GetVideoEncoderConfigurationOptionsResponse>")
     if name == "SetVideoEncoderConfiguration":

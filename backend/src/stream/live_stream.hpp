@@ -19,6 +19,18 @@ public:
         url_provider_ = std::move(p);
     }
 
+    // Основной поток: на случай, если суб-поток не открывается или браузер его не играет
+    void set_main_url_provider(UrlProvider p) {
+        std::lock_guard lock(mutex_);
+        main_url_provider_ = std::move(p);
+    }
+
+    // Кодек камеры, который браузер не покажет; пусто — всё в порядке
+    std::string unplayable_codec() {
+        std::lock_guard lock(mutex_);
+        return unplayable_codec_;
+    }
+
     // true — камера сейчас точно отдаёт поток (данные получает рекордер)
     void set_camera_alive(std::function<bool()> fn) { camera_alive_ = std::move(fn); }
 
@@ -32,10 +44,14 @@ private:
     double run_ffmpeg(const std::string& url, bool with_audio, bool hevc);
     void clean_output();
     void interruptible_sleep(int seconds);
-    std::string current_url();
+    std::string url_from(const UrlProvider& provider);
+    // Открывает камеру и выбирает поток для показа. false — показывать нечего
+    bool pick_source(std::string& url, std::string& codec);
 
     std::string live_path_;
-    UrlProvider url_provider_;
+    UrlProvider url_provider_, main_url_provider_;
+    std::string unplayable_codec_;
+    int sub_fails_ = 0;  // только поток run()
     std::function<bool()> camera_alive_;
 
     std::atomic<bool> running_{false};

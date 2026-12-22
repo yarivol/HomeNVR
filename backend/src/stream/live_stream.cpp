@@ -11,8 +11,14 @@
 
 #include "../camera/rtsp_probe.hpp"
 #include "../common/process.hpp"
+#include "../media/codecs.hpp"
 
 namespace fs = std::filesystem;
+
+namespace {
+// столько раз подряд не открылся суб-поток при живом основном — показываем основной
+constexpr int kSubTries = 2;
+}  // namespace
 
 LiveStream::LiveStream(std::string live_path) : live_path_(std::move(live_path)) {}
 
@@ -33,11 +39,11 @@ void LiveStream::stop() {
 
 void LiveStream::reload() { reload_requested_ = true; }
 
-std::string LiveStream::current_url() {
+std::string LiveStream::url_from(const UrlProvider& provider) {
     std::lock_guard lock(mutex_);
-    if (!url_provider_) return "";
+    if (!provider) return "";
     try {
-        return url_provider_();
+        return provider();
     } catch (const std::exception& e) {
         spdlog::error("live url provider failed: {}", e.what());
         return "";
@@ -114,12 +120,39 @@ double LiveStream::run_ffmpeg(const std::string& url, bool with_audio, bool hevc
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
 }
 
+bool LiveStream::pick_source(std::string& url, std::string& codec) {
+    bool seen = rtsp::probe(url, 10, &running_, &codec);
+    if (seen) sub_fails_ = 0;
+    else if (camera_alive_ && camera_alive_()) ++sub_fails_;
+
+    if (seen ? !media::browser_plays(codec) : sub_fails_ >= kSubTries) {
+        const std::string main = url_from(main_url_provider_);
+        if (!main.empty() && main != url) {
+            spdlog::warn("live: суб-поток {}, показываем основной", seen ? "в формате " + codec : "не открывается");
+            url = main;
+            seen = rtsp::probe(url, 10, &running_, &codec);
+        }
+    }
+    if (!seen) return false;
+
+    const bool plays = media::browser_plays(codec);
+    std::lock_guard lock(mutex_);
+    if (!plays && unplayable_codec_ != codec) spdlog::warn("live: камера отдаёт {}, браузер его не играет", codec);
+    unplayable_codec_ = plays ? "" : codec;
+    return plays;
+}
+
 void LiveStream::run() {
     bool with_audio = true;
     while (running_) {
-        if (reload_requested_.exchange(false)) with_audio = true;  // могла смениться камера
+        if (reload_requested_.exchange(false)) {  // могла смениться камера
+            with_audio = true;
+            sub_fails_ = 0;
+            std::lock_guard lock(mutex_);
+            unplayable_codec_.clear();
+        }
 
-        const std::string url = current_url();
+        std::string url = url_from(url_provider_);
         if (url.empty()) {
             interruptible_sleep(5);
             continue;
@@ -127,7 +160,7 @@ void LiveStream::run() {
 
         clean_output();
         std::string codec;
-        if (!rtsp::probe(url, 10, &running_, &codec)) {
+        if (!pick_source(url, codec)) {
             interruptible_sleep(5);
             continue;
         }

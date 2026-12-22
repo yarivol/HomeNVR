@@ -149,11 +149,14 @@ int main() {
         ws_hub.broadcast(event, payload);
     });
     motion.set_url_provider(sub_rtsp_url);
+    motion.set_main_url_provider(main_rtsp_url);
+    motion.set_camera_alive([&recorder] { return recorder.receiving(); });
     motion.start();
 
     // Live HLS (Phase 5): ffmpeg RTSP→HLS под супервизором
     LiveStream live(cfg.live_path);
     live.set_url_provider(sub_rtsp_url);
+    live.set_main_url_provider(main_rtsp_url);
     live.set_camera_alive([&recorder] { return recorder.receiving(); });
     live.start();
 
@@ -237,7 +240,7 @@ int main() {
     // API
     api::register_auth_routes(app, db);
     api::register_setup_routes(app, db, key_hex, reload_streams);
-    api::register_camera_routes(app, db, key_hex, cam, reload_streams);
+    api::register_camera_routes(app, db, key_hex, cam, live, reload_streams);
     api::register_storage_routes(app, db, storage);
     api::register_events_routes(app, db, cfg.thumbnails_path);
     api::register_stream_routes(app, db, exporter, cfg.live_path, cfg.hls_path,

@@ -146,6 +146,9 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetecto
             }
             if (!validation_error.empty()) return json_error(400, validation_error);
 
+            // Переподключение к камере — это дыра в архиве на пару секунд, поэтому
+            // запись трогаем, только если изменилось то, от чего она зависит
+            bool reload_recorder = false, reload_motion = false;
             try {
                 std::string changed;
                 db.tx([&](pqxx::work& w) {
@@ -153,11 +156,17 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetecto
                         if (!kSettingsRules.count(key)) continue;  // whitelist по правилам
                         // сериализуем значение обратно в JSON для JSONB-колонки
                         std::string json_str = crow::json::wvalue(body[key]).dump();
-                        w.exec_params(
+                        const auto r = w.exec_params(
                             "INSERT INTO system_settings (key, value, updated_at) "
                             "VALUES ($1, $2::jsonb, now()) "
-                            "ON CONFLICT (key) DO UPDATE SET value=$2::jsonb, updated_at=now()",
+                            "ON CONFLICT (key) DO UPDATE SET value=$2::jsonb, updated_at=now() "
+                            "WHERE system_settings.value IS DISTINCT FROM $2::jsonb",
                             key, json_str);
+                        if (r.affected_rows() == 0) continue;
+                        const std::string k = key;
+                        reload_recorder |= k == "recording_mode" || k == "segment_duration_sec" ||
+                                           k == "pre_buffer_sec" || k == "motion_cooldown_sec";
+                        reload_motion |= k.rfind("motion_", 0) == 0;
                         if (!changed.empty()) changed += ", ";
                         changed += std::string(key) + "=" + json_str;
                     }
@@ -169,8 +178,8 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetecto
             }
 
             // настройки записи/motion применяются на лету
-            motion.reload();
-            recorder.reload();
+            if (reload_motion) motion.reload();
+            if (reload_recorder) recorder.reload();
 
             crow::json::wvalue res;
             res["ok"] = true;

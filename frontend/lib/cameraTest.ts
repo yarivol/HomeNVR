@@ -1,7 +1,10 @@
 export interface CameraTest {
   onvif?: { ok: boolean; manufacturer?: string; model?: string; streams_found?: boolean };
-  rtsp?: { ok: boolean };
+  rtsp?: { ok: boolean; unplayable_codec?: string };
 }
+
+export const unplayableText = (codec: string) =>
+  `Камера отдаёт видео в формате ${codec}, браузер его не показывает. Включите в настройках самой камеры H.264 или H.265.`;
 
 // Результат проверки камеры человеческим языком
 export function cameraTestText(r: CameraTest): string {
@@ -11,8 +14,10 @@ export function cameraTestText(r: CameraTest): string {
     : "По ONVIF камера не отвечает: проверьте адрес, порт, логин и пароль.";
   const video = !r.rtsp
     ? "Адрес видеопотока не найден, укажите RTSP URL вручную."
-    : r.rtsp.ok
-      ? "Видео идёт."
-      : "Видеопоток не открывается.";
+    : !r.rtsp.ok
+      ? "Видеопоток не открывается."
+      : r.rtsp.unplayable_codec
+        ? unplayableText(r.rtsp.unplayable_codec)
+        : "Видео идёт.";
   return `${onvif} ${video}`;
 }

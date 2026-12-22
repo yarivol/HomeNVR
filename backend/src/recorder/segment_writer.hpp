@@ -12,6 +12,7 @@ extern "C" {
 }
 
 #include "../db/database.hpp"
+#include "dts_smoother.hpp"
 #include "audio_transcoder.hpp"
 
 class SegmentWriter {
@@ -66,6 +67,7 @@ private:
     double lead_sec_ = 0;
     std::chrono::steady_clock::time_point opened_{};
     std::vector<std::int64_t> last_dts_;  // по выходным потокам
+    DtsSmoother smoother_;  // видео
     int write_errors_ = 0;
 
     Meta meta_;

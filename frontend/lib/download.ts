@@ -1,4 +1,5 @@
 // Скачивание куска архива: backend собирает MP4 в фоне, мы ждём готовности.
+// Если внутри периода у камеры сменился формат видео, файлов будет несколько.
 import { apiJson } from "./api";
 
 interface Task {
@@ -11,12 +12,15 @@ const MAX_FAILS = 10; // подряд: короткий перезапуск с�
 const MAX_WAIT_MS = 30 * 60_000; // столько же backend даёт на сборку файла
 
 export async function downloadRange(from: number, to: number): Promise<void> {
-  const task = await apiJson<{ id: number }>("/api/export", {
+  const end = Math.min(to, Date.now());
+  for (let start: number | undefined = from; start !== undefined; ) start = await downloadFile(start, end);
+}
+
+// Возвращает момент, с которого нужен следующий файл
+async function downloadFile(from: number, to: number): Promise<number | undefined> {
+  const task = await apiJson<{ id: number; next?: number }>("/api/export", {
     method: "POST",
-    body: JSON.stringify({
-      start: new Date(from).toISOString(),
-      end: new Date(Math.min(to, Date.now())).toISOString(),
-    }),
+    body: JSON.stringify({ start: new Date(from).toISOString(), end: new Date(to).toISOString() }),
   });
   let fails = 0;
   for (const deadline = Date.now() + MAX_WAIT_MS; Date.now() < deadline; ) {
@@ -34,7 +38,7 @@ export async function downloadRange(from: number, to: number): Promise<void> {
       a.href = st.download_url;
       a.download = "";
       a.click();
-      return;
+      return task.next;
     }
     if (st.status === "FAILED") throw new Error("Не удалось подготовить файл. Возможно, за этот период нет записи");
   }
