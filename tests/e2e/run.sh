@@ -134,12 +134,13 @@ echo "=== второй поток не работает, основной жив
 EVENTS=$(sql "SELECT count(*) FROM motion_events")
 api -X PATCH $BASE/api/camera -d '{"rtsp_url":"rtsp://camera:8554/main","rtsp_sub_url":"rtsp://camera:8554/nosuch"}' >/dev/null
 check "прямой эфир идёт с основного" until_ok 90 code_is /stream/live/index.m3u8 200
+check "проверка камеры говорит о втором потоке" grep -q '"rtsp_sub":{"ok":false}' <(api -X POST $BASE/api/camera/test -d '{}')
 check "движение ищется в основном" until_ok 150 sql_ge "SELECT count(*) FROM motion_events" $((EVENTS + 1))
 
 echo "=== камера с кодеком, который браузер не играет"
 api -X PATCH $BASE/api/camera -d '{"rtsp_url":"rtsp://camera:8554/old","rtsp_sub_url":""}' >/dev/null
 check "причина видна вместо чёрного экрана" until_ok 60 body_has /api/camera '"unplayable_codec":"MPEG-4"'
-check "проверка камеры тоже предупреждает" grep -q '"unplayable_codec"' <(api -X POST $BASE/api/camera/test -d '{"rtsp_url":"rtsp://camera:8554/old"}')
+check "проверка камеры тоже предупреждает" grep -q '"unplayable_codec"' <(api -X POST $BASE/api/camera/test -d '{}')
 check "запись при этом идёт" until_ok 60 sql_ge "SELECT count(*) FROM recordings WHERE codec='mpeg4'" 1
 api -X POST $BASE/api/camera/autodetect -d '{}' >/dev/null
 check "предупреждение снято" until_ok 60 bash -c "! curl -s -b $JAR $BASE/api/camera | grep -q unplayable"

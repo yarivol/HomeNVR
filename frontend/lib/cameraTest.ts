@@ -1,6 +1,7 @@
 export interface CameraTest {
   onvif?: { ok: boolean; manufacturer?: string; model?: string; streams_found?: boolean };
   rtsp?: { ok: boolean; unplayable_codec?: string };
+  rtsp_sub?: { ok: boolean };
 }
 
 export const unplayableText = (codec: string) =>
@@ -19,5 +20,7 @@ export function cameraTestText(r: CameraTest): string {
       : r.rtsp.unplayable_codec
         ? unplayableText(r.rtsp.unplayable_codec)
         : "Видео идёт.";
-  return `${onvif} ${video}`;
+  const sub =
+    r.rtsp_sub?.ok === false ? " Второй поток не открывается, просмотр и движение работают с основного." : "";
+  return `${onvif} ${video}${sub}`;
 }

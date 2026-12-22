@@ -49,10 +49,10 @@ Creds creds_from(const crow::json::rvalue& body, const std::optional<Creds>& sav
     return c;
 }
 
-std::string saved_url(db::Database& db, const std::string& key_hex) {
+std::string saved_url(db::Database& db, const std::string& key_hex, bool is_sub) {
     return db.tx([&](pqxx::work& w) -> std::string {
-        const auto r = w.exec(
-            "SELECT rtsp_url_encrypted FROM camera_profiles WHERE camera_id=1 AND NOT is_substream LIMIT 1");
+        const auto r = w.exec_params(
+            "SELECT rtsp_url_encrypted FROM camera_profiles WHERE camera_id=1 AND is_substream=$1 LIMIT 1", is_sub);
         return r.empty() ? "" : crypto::decrypt(r[0][0].as<std::string>(), key_hex);
     });
 }
@@ -196,7 +196,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
 
     // POST /api/camera/test — проверка соединения БЕЗ сохранения (ADMIN, а также
     // мастер первого запуска, пока пользователей ещё нет — ТЗ §73.5).
-    // body: {ip, onvif_port, username, password?, rtsp_url?}
+    // body: {ip, onvif_port, username, password?, rtsp_url?, rtsp_sub_url?}
     CROW_ROUTE(app, "/api/camera/test").methods(crow::HTTPMethod::POST)(
         [&db, &key_hex](const crow::request& req) {
             if (!auth::require_admin(req, db)) {
@@ -209,17 +209,22 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
             const auto body = json_object(req);
             if (!body) return json_error(400, "Некорректный JSON");
             Creds c;
-            std::string rtsp_url;
+            std::string rtsp_url, sub_url;
+            bool same_camera = false;
             try {
-                c = creds_from(body, load_creds(db, key_hex));
+                const auto saved = load_creds(db, key_hex);
+                c = creds_from(body, saved);
+                same_camera = saved && saved->ip == c.ip;
                 if (body.has("rtsp_url")) rtsp_url = body["rtsp_url"].s();
+                if (body.has("rtsp_sub_url")) sub_url = body["rtsp_sub_url"].s();
             } catch (const std::exception&) {
                 return json_error(400, "Неверный тип значения");
             }
             if (c.ip.empty() && rtsp_url.empty())
                 return json_error(400, "Укажите IP-адрес камеры или RTSP URL");
-            if (!rtsp_url.empty() && !rtsp::valid_url(rtsp_url))
-                return json_error(400, "RTSP URL должен начинаться с rtsp://");
+            for (const auto& url : {rtsp_url, sub_url})
+                if (!url.empty() && !rtsp::valid_url(url))
+                    return json_error(400, "RTSP URL должен начинаться с rtsp://");
 
             crow::json::wvalue res;
 
@@ -245,15 +250,20 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                 res["onvif"]["error"] = "Камера не отвечает по ONVIF";
             }
 
-            // 2. RTSP: указанный адрес, иначе найденный, иначе сохранённый
+            // 2. RTSP: указанный адрес, иначе сохранённый (с него идёт запись, его и
+            // надо проверить), а если адрес камеры в форме новый, то найденный
+            if (same_camera && rtsp_url.empty()) rtsp_url = saved_url(db, key_hex, false);
+            if (same_camera && sub_url.empty()) sub_url = saved_url(db, key_hex, true);
             if (rtsp_url.empty() && found.main) rtsp_url = found.main->url;
-            if (rtsp_url.empty()) rtsp_url = saved_url(db, key_hex);
             if (!rtsp_url.empty()) {
                 std::string codec;
                 const bool ok = rtsp::probe(rtsp::with_credentials(rtsp_url, c.user, c.pass), 10, nullptr, &codec);
                 res["rtsp"]["ok"] = ok;
                 if (ok && !media::browser_plays(codec)) res["rtsp"]["unplayable_codec"] = media::codec_title(codec);
                 if (!ok) res["rtsp"]["error"] = "Не удалось подключиться к потоку";
+                // без второго потока всё работает с основного, но знать об этом надо
+                if (ok && !sub_url.empty())
+                    res["rtsp_sub"]["ok"] = rtsp::probe(rtsp::with_credentials(sub_url, c.user, c.pass));
             }
             return crow::response(200, res);
         });
