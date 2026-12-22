@@ -32,9 +32,9 @@ bool probe(const std::string& url, int timeout_sec, const std::atomic<bool>* kee
     if (avformat_open_input(&fmt, url.c_str(), nullptr, &opts) == 0) {
         if (avformat_find_stream_info(fmt, nullptr) >= 0) {
             AVPacket* pkt = av_packet_alloc();
-            // ждём первый видеопакет (до 50 пакетов)
-            for (int i = 0; i < 50 && !ok; ++i) {
-                if (av_read_frame(fmt, pkt) < 0) break;
+            // ждём первый видеопакет, пока не выйдет время. Считать пакеты нельзя:
+            // звук шлёт их по 50 в секунду, а кадр бывает и один в секунду
+            while (!ok && av_read_frame(fmt, pkt) >= 0) {
                 const auto* par = fmt->streams[pkt->stream_index]->codecpar;
                 if (par->codec_type == AVMEDIA_TYPE_VIDEO) {
                     spdlog::debug("rtsp probe ok: {}x{}, codec_id={}",

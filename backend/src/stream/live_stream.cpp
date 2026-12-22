@@ -18,6 +18,8 @@ namespace fs = std::filesystem;
 namespace {
 // столько раз подряд не открылся суб-поток при живом основном — показываем основной
 constexpr int kSubTries = 2;
+// плейлист не меняется столько времени — ffmpeg жив, но кадров нет
+constexpr auto kStaleLimit = std::chrono::seconds(60);
 }  // namespace
 
 LiveStream::LiveStream(std::string live_path) : live_path_(std::move(live_path)) {}
@@ -105,12 +107,26 @@ double LiveStream::run_ffmpeg(const std::string& url, bool with_audio, bool hevc
 
     std::string partial;
     bool exited = false;
+    // -timeout не спасает, если у камеры зависло только видео, а звук идёт
+    const auto playlist = fs::path(live_path_) / "index.m3u8";
+    fs::file_time_type seen{};
+    auto changed = started;
     while (running_ && !reload_requested_) {
         int status = 0;
         const pid_t r = waitpid(pid, &status, WNOHANG);
         proc::drain_to_log(fds[0], "live ffmpeg", partial);
         if (r != 0) {
             exited = true;
+            break;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        std::error_code ec;
+        const auto written = fs::last_write_time(playlist, ec);
+        if (!ec && written != seen) {
+            seen = written;
+            changed = now;
+        } else if (now - changed > kStaleLimit) {
+            spdlog::warn("live: видео не поступает, переподключаемся");
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(200));

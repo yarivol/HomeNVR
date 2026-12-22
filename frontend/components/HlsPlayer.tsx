@@ -72,7 +72,9 @@ export default function HlsPlayer({ src, live = false, controls = true, rate = 1
         // сразу после старта трансляции плейлиста ещё нет (404). startLoad()
         // без загруженного плейлиста ничего не делает — нужен loadSource
         if (live) later(() => hls.loadSource(src));
-        else if (data.details === d.MANIFEST_LOAD_ERROR) setError("Запись больше недоступна, выберите время заново");
+        // 404: копию для просмотра уже убрали (пауза дольше двух часов)
+        else if (data.details === d.MANIFEST_LOAD_ERROR || data.response?.code === 404)
+          setError("Запись больше недоступна, выберите время заново");
         else later(() => hls.startLoad());
       });
       return () => {

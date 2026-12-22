@@ -4,6 +4,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <chrono>
 #include <mutex>
 #include <unordered_map>
@@ -112,7 +113,10 @@ void register_auth_routes(crow::SimpleApp& app, db::Database& db) {
 
         if (!ok) {
             register_fail(ip);
-            spdlog::warn("login failed for user '{}'", username);
+            // имя пришло снаружи: перевод строки в нём подделал бы запись в логе
+            std::string shown = username;
+            std::replace_if(shown.begin(), shown.end(), [](unsigned char ch) { return ch < 32 || ch == 127; }, '?');
+            spdlog::warn("login failed for user '{}'", shown);
             return json_error(401, "Неверный логин или пароль");
         }
 

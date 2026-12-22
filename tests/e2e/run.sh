@@ -84,6 +84,10 @@ COUNT=$(segments)
 api -X PATCH $BASE/api/admin/settings -d '{"motion_sensitivity":0.55,"segment_duration_sec":60}' >/dev/null
 sleep 3
 check "настройка движения не прерывает запись" test "$(segments)" = "$COUNT"
+COUNT=$(segments)
+api -X PATCH $BASE/api/camera -d "{\"name\":\"Калитка\",$CAM}" >/dev/null
+sleep 3
+check "новое название камеры не прерывает запись" test "$(segments)" = "$COUNT"
 check "событие движения с картинкой" until_ok 90 sql_ge "SELECT count(*) FROM motion_events WHERE thumbnail_path IS NOT NULL AND recording_id IS NOT NULL" 1
 
 echo "=== обход всего API"
@@ -147,6 +151,15 @@ check "предупреждение снято" until_ok 60 bash -c "! curl -s -
 check "возврат на H.264" until_ok 60 sql_is "SELECT codec FROM recordings ORDER BY id DESC LIMIT 1" h264
 sleep 5
 
+echo "=== у камеры зависло видео, а звук идёт"
+api -X PATCH $BASE/api/camera -d '{"rtsp_url":"rtsp://camera:8554/stall","rtsp_sub_url":""}' >/dev/null
+check "запись началась" until_ok 60 sql_ge "SELECT count(*) FROM recordings WHERE height=360 AND width=640" 1
+check "эфир начался" until_ok 60 code_is /stream/live/index.m3u8 200
+check "запись заметила пропажу кадров" until_ok 120 status_is recording error
+check "эфир не показывает застывшие секунды" until_ok 120 code_is /stream/live/index.m3u8 404
+api -X POST $BASE/api/camera/autodetect -d '{}' >/dev/null
+check "обычная камера снова пишется" until_ok 60 status_is recording running
+
 echo "=== рестарт PostgreSQL"
 RESTARTS=$(docker inspect -f '{{.State.StartedAt}}' homenvr-backend)
 docker stop -t 5 homenvr-postgres >/dev/null
@@ -190,6 +203,9 @@ back find /data/recordings -name '*.mp4' -mmin +0.3 -exec touch -d '-20 min' {} 
 FRESH=$(sql "SELECT file_path FROM recordings WHERE ended_at IS NOT NULL ORDER BY id DESC LIMIT 1")
 FRESH_SEC=$(sql "SELECT round(extract(epoch FROM duration)) FROM recordings WHERE file_path='$FRESH'")
 back touch -d '-20 min' "/data/recordings/$FRESH"
+tar -czf data/bad.tar.gz README.md
+check "чужой файл вместо бэкапа отклонён" bash -c "! (echo yes | ./scripts/restore.sh data/bad.tar.gz)"
+check "и система при этом работает" code_is /health 200
 AGED=$(back find /data/recordings -name '*.mp4' -mmin +10 | wc -l)
 check "restore.sh" bash -c "echo yes | ./scripts/restore.sh data/backups/$BACKUP"
 check "система поднялась после восстановления" until_ok 90 code_is /health 200
@@ -205,6 +221,17 @@ api -X PATCH $BASE/api/admin/settings -d '{"recording_mode":"motion"}' >/dev/nul
 check "в тишине ждёт" until_ok 60 status_is recording armed
 check "на движение включается" until_ok 60 status_is recording running
 check "и выключается" until_ok 60 status_is recording armed
+
+echo "=== на диске кончилось место"
+OLD=$(date -u +%FT%TZ)
+# каталог вместо файла: удалить его нельзя, как и файл на диске, ушедшем в «только чтение»
+back sh -c 'mkdir -p /data/recordings/camera/stuck.mp4/x'
+sql "INSERT INTO recordings (camera_id, started_at, ended_at, duration, file_path, file_size, codec)
+     VALUES (1, now() - interval '3 hours', now() - interval '2 hours', interval '1 hour', 'camera/stuck.mp4', 1, 'h264')" >/dev/null
+sql "UPDATE system_settings SET value='0.01' WHERE key='max_storage_usage'" >/dev/null
+check "старые записи удалены" until_ok 90 sql_is "SELECT count(*) FROM recordings WHERE ended_at < '$OLD' AND file_path <> 'camera/stuck.mp4'" 0
+check "файл не удалился: запись о нём цела" sql_is "SELECT count(*) FROM recordings WHERE file_path='camera/stuck.mp4'" 1
+sql "UPDATE system_settings SET value='0.9' WHERE key='max_storage_usage'" >/dev/null
 
 echo "=== остановка"
 docker stop -t 30 homenvr-backend >/dev/null

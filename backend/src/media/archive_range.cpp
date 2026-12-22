@@ -10,6 +10,7 @@
 
 extern "C" {
 #include <libavformat/avformat.h>
+#include <libavutil/dict.h>
 }
 
 #include "../common/process.hpp"
@@ -49,7 +50,12 @@ double video_end(AVFormatContext* ctx, int stream) {
 
 int probe_file(const std::string& path, VideoInfo& info, bool with_duration) {
     AVFormatContext* ctx = nullptr;
-    int rc = avformat_open_input(&ctx, path.c_str(), nullptr, nullptr);
+    // без ignidx ffmpeg при открытии обходит все фрагменты файла: на HDD проверка
+    // суток архива превращалась в десятки тысяч чтений
+    AVDictionary* opts = nullptr;
+    if (!with_duration) av_dict_set(&opts, "fflags", "+ignidx", 0);
+    int rc = avformat_open_input(&ctx, path.c_str(), nullptr, &opts);
+    av_dict_free(&opts);
     if (rc < 0) return rc;
     rc = av_find_best_stream(ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
     if (rc >= 0) {

@@ -12,13 +12,24 @@ load_env() {
   PGDB="${POSTGRES_DB:-homenvr}"
 }
 
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+# проверяем до остановки: с негодным файлом система должна остаться как была
+if ! tar -xzf "$BACKUP" -C "$TMP" 2>/dev/null || [ ! -s "$TMP/config/secret_key" ] ||
+  [ "$(head -c 5 "$TMP/homenvr.dump" 2>/dev/null)" != PGDMP ]; then
+  echo "Файл повреждён или это не бэкап HomeNVR. Ничего не изменено."
+  exit 1
+fi
+
 echo "ВНИМАНИЕ: текущие данные БД и конфигурация будут ПЕРЕЗАПИСАНЫ."
 read -r -p "Продолжить? [yes/N] " ans
 [ "$ans" = "yes" ] || { echo "отменено"; exit 0; }
 
-TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
-tar -xzf "$BACKUP" -C "$TMP"
+# прежние ключ и пароли: вернём их, если база не восстановится
+OLD="$TMP/old"
+mkdir -p "$OLD/config" data/config
+cp -r data/config/. "$OLD/config/"
+[ -f .env ] && cp .env "$OLD/env"
 
 echo "==> Останавливаю backend/frontend"
 docker compose stop backend frontend nginx
@@ -48,7 +59,19 @@ if [ -n "${POSTGRES_PASSWORD:-}" ]; then
     docker exec -i homenvr-postgres psql -q -U "$PGUSER" -d "$PGDB" -v u="$PGUSER" -v p="$POSTGRES_PASSWORD"
 fi
 docker cp "$TMP/homenvr.dump" homenvr-postgres:/tmp/homenvr.dump
-docker exec homenvr-postgres pg_restore -U "$PGUSER" -d "$PGDB" --clean --if-exists /tmp/homenvr.dump
+# одной транзакцией: при ошибке база остаётся прежней, а не наполовину стёртой
+if ! docker exec homenvr-postgres pg_restore -U "$PGUSER" -d "$PGDB" --clean --if-exists --single-transaction /tmp/homenvr.dump; then
+  echo "База не восстановилась, возвращаю прежние настройки и запускаю систему как была"
+  cp -r "$OLD/config/." data/config/
+  if [ -f "$OLD/env" ]; then
+    cp "$OLD/env" .env
+    load_env
+    echo "ALTER USER :\"u\" PASSWORD :'p'" |
+      docker exec -i homenvr-postgres psql -q -U "$PGUSER" -d "$PGDB" -v u="$PGUSER" -v p="$POSTGRES_PASSWORD"
+  fi
+  docker compose up -d
+  exit 1
+fi
 docker exec homenvr-postgres rm -f /tmp/homenvr.dump
 
 echo "==> Запускаю систему"

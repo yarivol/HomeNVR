@@ -27,15 +27,6 @@ void Exporter::start() {
     if (running_.exchange(true)) return;
     std::error_code ec;
     fs::create_directories(exports_path_, ec);
-    // восстановление после падения/restart'а: задачи, застрявшие
-    // в PROCESSING (backend убили посреди ffmpeg), помечаем FAILED
-    try {
-        db_.tx([](pqxx::work& w) {
-            w.exec("UPDATE exports SET status='FAILED' WHERE status='PROCESSING'");
-        });
-    } catch (const std::exception& e) {
-        spdlog::error("export recovery failed: {}", e.what());
-    }
     // файлы-сироты: бэкап упал посреди ffmpeg — частичный export_*.mp4
     // остаётся на диске навсегда (cleanup удаляет только READY). Убираем.
     try {
@@ -187,6 +178,9 @@ void Exporter::cleanup_expired() {
 
 bool Exporter::process_next() {
     const auto task = db_.tx([](pqxx::work& w) -> std::optional<std::tuple<long long, std::string, std::string>> {
+        // Очередь разбирает один поток, и сейчас он свободен: всё, что числится в
+        // работе, осталось от убитого backend'а или от сбоя БД в конце задачи
+        w.exec("UPDATE exports SET status='FAILED' WHERE status='PROCESSING'");
         const auto r = w.exec(
             "SELECT id, start_time::text, end_time::text FROM exports "
             "WHERE status='QUEUED' ORDER BY created_at LIMIT 1");

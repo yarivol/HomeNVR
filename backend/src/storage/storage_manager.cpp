@@ -30,6 +30,7 @@ constexpr double kWarnThreshold = 0.8;
 constexpr double kCleanupHysteresis = 0.05;
 constexpr size_t kMaxHlsSessions = 12;
 constexpr auto kOrphanAge = std::chrono::minutes(5);
+constexpr int kMaxDeleteErrors = 3;  // столько файлов не удалилось — дело в диске
 constexpr int kAdoptPerCycle = 500;  // большой архив возвращаем порциями
 // время изменения файла и время в его имени расходятся — архив копировали,
 // верим имени
@@ -140,31 +141,43 @@ void StorageManager::enforce_limit(const Stats& s) {
     spdlog::warn("storage limit reached ({:.0f}%, threshold {:.0f}%), deleting oldest segments",
                  s.usage_percent * 100, threshold * 100);
 
-    int deleted = 0;
+    int deleted = 0, errors = 0;
+    // Место считаем по удалённым файлам, а не по диску: btrfs и ZFS освобождают
+    // его с задержкой, и цикл успевал бы снести лишнее
     double usage = s.usage_percent;
     const double cleanup_target = threshold - kCleanupHysteresis;
-    while (usage > cleanup_target && deleted < 1000) {
+    while (running_ && usage > cleanup_target && deleted < 1000 && errors < kMaxDeleteErrors) {
         // самый старый закрытый сегмент (текущий не трогаем: ended_at IS NOT NULL)
-        auto oldest = db_.tx([](pqxx::work& w) -> std::optional<std::pair<long long, std::string>> {
-            const auto r = w.exec(
+        auto oldest = db_.tx([&](pqxx::work& w) -> std::optional<std::pair<long long, std::string>> {
+            const auto r = w.exec_params(
                 "SELECT id, file_path FROM recordings "
-                "WHERE ended_at IS NOT NULL ORDER BY started_at ASC LIMIT 1");
+                "WHERE ended_at IS NOT NULL ORDER BY started_at, id LIMIT 1 OFFSET $1", errors);
             if (r.empty()) return std::nullopt;
             return std::make_pair(r[0]["id"].as<long long>(),
                                   r[0]["file_path"].as<std::string>());
         });
         if (!oldest) break;  // больше нечего удалять
 
+        const auto file = fs::path(recordings_path_) / oldest->second;
         std::error_code ec;
-        fs::remove(fs::path(recordings_path_) / oldest->second, ec);
-        if (ec) spdlog::warn("cannot delete file (already gone?): {}", oldest->second);
+        const auto size = fs::file_size(file, ec);
+        const bool had_file = !ec;
+        fs::remove(file, ec);  // файла уже нет — не ошибка
+        if (ec) {
+            // видео на месте, значит и строка нужна: без неё архив пропал бы из вида,
+            // а места не прибавилось бы
+            spdlog::error("storage: не удаляется {}: {}", oldest->second, ec.message());
+            ++errors;
+            continue;
+        }
 
         db_.tx([&](pqxx::work& w) {
             // события движения, ссылающиеся на сегмент, отвязываются (ON DELETE SET NULL)
             w.exec_params("DELETE FROM recordings WHERE id=$1", oldest->first);
         });
         ++deleted;
-        usage = collect().usage_percent;
+        if (had_file && s.total_bytes)
+            usage -= static_cast<double>(size) / static_cast<double>(s.total_bytes);
     }
 
     if (deleted > 0)

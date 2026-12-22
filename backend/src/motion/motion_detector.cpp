@@ -21,6 +21,7 @@ namespace fs = std::filesystem;
 
 namespace {
 constexpr int kReconnectSec = 10;
+constexpr int kReadTimeoutSec = 30;     // столько ждём следующий кадр
 constexpr int kThumbWidth = 480;       // превью события (ТЗ §26)
 constexpr size_t kMaxPending = 1000;    // событий в памяти, пока БД недоступна
 // столько раз подряд не открылся суб-поток при живом основном — смотрим основной
@@ -312,8 +313,8 @@ bool MotionDetector::detection_session(const std::string& url) {
             event_fn_("motion.ended", "{\"score\":" + std::to_string(event_max_score) + "}");
     };
 
+    irq.arm_seconds(kReadTimeoutSec);
     while (running_ && !reload_requested_) {
-        irq.arm_seconds(30);
         if (av_read_frame(in, pkt) < 0) {
             if (running_ && !reload_requested_) {
                 spdlog::warn("motion: stream read error");
@@ -325,6 +326,7 @@ bool MotionDetector::detection_session(const std::string& url) {
             av_packet_unref(pkt);
             continue;
         }
+        irq.arm_seconds(kReadTimeoutSec);  // только по кадрам: звук может идти и без видео
         if (avcodec_send_packet(dec, pkt) < 0) {
             av_packet_unref(pkt);
             continue;

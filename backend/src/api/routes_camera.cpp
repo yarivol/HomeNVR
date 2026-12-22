@@ -6,6 +6,7 @@
 #include <spdlog/spdlog.h>
 
 #include <optional>
+#include <vector>
 
 #include "../auth/session.hpp"
 #include "../camera/discovery.hpp"
@@ -55,6 +56,23 @@ std::string saved_url(db::Database& db, const std::string& key_hex, bool is_sub)
             "SELECT rtsp_url_encrypted FROM camera_profiles WHERE camera_id=1 AND is_substream=$1 LIMIT 1", is_sub);
         return r.empty() ? "" : crypto::decrypt(r[0][0].as<std::string>(), key_hex);
     });
+}
+
+// Всё, от чего зависит подключение к камере. nullopt — прочитать не вышло (сменили
+// ключ шифрования), тогда считаем, что изменилось всё
+std::optional<std::vector<std::string>> stream_config(db::Database& db, const std::string& key_hex) {
+    try {
+        const auto c = load_creds(db, key_hex).value_or(Creds{});
+        const auto enabled = db.tx([](pqxx::work& w) {
+            const auto r = w.exec("SELECT enabled::text FROM camera WHERE id=1");
+            return r.empty() ? std::string() : r[0][0].as<std::string>();
+        });
+        return std::vector<std::string>{c.ip, std::to_string(c.port), c.user, c.pass, enabled,
+                                        saved_url(db, key_hex, false), saved_url(db, key_hex, true)};
+    } catch (const std::exception& e) {
+        spdlog::warn("camera: прежние настройки не прочитаны: {}", e.what());
+        return std::nullopt;
+    }
 }
 
 }  // namespace
@@ -145,6 +163,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
             if (v_rtsp_sub.has_value() && !v_rtsp_sub->empty() && !rtsp::valid_url(*v_rtsp_sub))
                 return json_error(400, "RTSP URL должен начинаться с rtsp://");
 
+            const auto before = stream_config(db, key_hex);
             try {
                 db.tx([&](pqxx::work& w) {
                     // камера одна — строка с id=1 создаётся при первом сохранении
@@ -187,8 +206,9 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                 }
             spdlog::info("admin: настройки камеры изменены: {}", changed);
 
-            // смена одного лишь названия не должна рвать запись
-            if (v_ip || v_port || v_user || v_pass || v_enabled || v_rtsp || v_rtsp_sub) reload_streams();
+            // Смена одного лишь названия не должна рвать запись. Форма всегда шлёт все
+            // поля, поэтому смотрим на значения, а не на то, что прислали
+            if (!before || stream_config(db, key_hex) != before) reload_streams();
             crow::json::wvalue res;
             res["ok"] = true;
             return crow::response(200, res);

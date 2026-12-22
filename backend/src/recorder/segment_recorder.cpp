@@ -271,10 +271,11 @@ bool SegmentRecorder::record_session(const std::string& url, bool by_motion) {
         spdlog::info("motion recording armed (pre-buffer {}s)", pre_buffer_sec);
     }
 
+    // Кадры обязаны приходить: молчание камеры — это обрыв. Звук не в счёт, иначе
+    // камера с зависшим видео считалась бы живой
+    irq.arm_seconds(kReadTimeoutSec);
     while (running_ && !reload_requested_) {
         av_packet_unref(pkt.p);
-        // данные обязаны приходить: молчание камеры — это обрыв
-        irq.arm_seconds(kReadTimeoutSec);
         if (av_read_frame(in.ctx, pkt.p) < 0) {
             if (!running_ || reload_requested_) break;
             spdlog::warn("recorder: stream read error");
@@ -290,6 +291,7 @@ bool SegmentRecorder::record_session(const std::string& url, bool by_motion) {
         const double sec = ts == AV_NOPTS_VALUE ? last_video_sec
                                                 : ts * av_q2d(in.ctx->streams[si]->time_base);
         if (is_video) {
+            irq.arm_seconds(kReadTimeoutSec);
             last_packet_ms_ = avx::Interrupt::now_ms();
             if (last_video_sec >= 0 && std::abs(sec - last_video_sec) > kMaxJumpSec) {
                 spdlog::warn("recorder: скачок времени потока, начинаем новый сегмент");
