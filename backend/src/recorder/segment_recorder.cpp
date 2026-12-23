@@ -326,7 +326,12 @@ bool SegmentRecorder::record_session(const std::string& url, bool by_motion) {
         const double lead = prebuf.span_sec();
         // сегмент начинается с кейфрейма: либо он уже в pre-buffer, либо ждём
         const bool can_open = key || !prebuf.empty();
-        const bool rotate = writer_.is_open() && key && writer_.elapsed_sec() >= segment_sec;
+        // Часы сервера перевели (после включения их поправил NTP): у нового файла время
+        // будет уже верным, а начатый остался бы со старым до конца
+        const bool clock_changed = key && writer_.clock_changed();
+        if (clock_changed) spdlog::warn("recorder: часы сервера переведены, начинаем новый файл");
+        const bool rotate =
+            writer_.is_open() && key && (clock_changed || writer_.elapsed_sec() >= segment_sec);
         if (!writer_.is_open() || rotate) {
             if (!can_open) continue;
             const bool first = state_ != kRunning;

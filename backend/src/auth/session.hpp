@@ -4,6 +4,7 @@
 #include <crow.h>
 
 #include <optional>
+#include <stdexcept>
 #include <string>
 
 #include "../db/database.hpp"
@@ -32,9 +33,15 @@ void destroy_session(db::Database& db, const std::string& token);
 // Достаёт пользователя из cookie "homenvr_session". nullopt — не авторизован.
 std::optional<AuthUser> authenticate(const crow::request& req, db::Database& db);
 
-// Хелперы для handlers: возвращают готовый 401/403, если доступа нет.
-// Использование: auto user = require_user(req, db); if (!user) return deny();
+// Сессии нет или она кончилась. Общий обработчик ошибок превращает это в 401
+struct Unauthorized : std::runtime_error {
+    Unauthorized() : std::runtime_error("Нет авторизации") {}
+};
+
+// Проверка доступа в начале handler'а: nullopt — доступа нет.
 std::optional<AuthUser> require_user(const crow::request& req, db::Database& db);
+// Без сессии бросает Unauthorized: ответ «нужны права администратора» оставлял бы человека
+// с истёкшим входом на мёртвой странице, а по 401 интерфейс отправляет его войти заново
 std::optional<AuthUser> require_admin(const crow::request& req, db::Database& db);
 
 // Заголовок Set-Cookie для установки/сброса сессии

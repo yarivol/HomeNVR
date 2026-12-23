@@ -99,7 +99,7 @@ export default function SetupPage() {
           >
             <h1 className="text-2xl font-semibold">Первый запуск</h1>
             <p className="text-neutral-500">Создайте учётную запись администратора.</p>
-            <input className={input} placeholder="Имя пользователя" autoComplete="username" required maxLength={64}
+            <input className={input} placeholder="Имя пользователя" autoComplete="username" autoCapitalize="none" required maxLength={64}
               value={username} onChange={(e) => setUsername(e.target.value)} />
             <input className={input} type="password" placeholder="Пароль (минимум 8 символов)"
               autoComplete="new-password" required minLength={8}
@@ -119,8 +119,9 @@ export default function SetupPage() {
               Обычно хватает IP-адреса, логина и пароля камеры: адрес видеопотока найдётся сам.
             </p>
             <input className={input} placeholder="Название" {...field("name")} />
-            <input className={input} placeholder="IP-адрес камеры" inputMode="decimal" {...field("ip")} />
-            <input className={input} placeholder="Логин камеры" autoComplete="off" {...field("username")} />
+            {/* не decimal: на русском iPhone в той раскладке запятая вместо точки */}
+            <input className={input} placeholder="IP-адрес камеры" inputMode="url" autoCapitalize="none" {...field("ip")} />
+            <input className={input} placeholder="Логин камеры" autoComplete="off" autoCapitalize="none" {...field("username")} />
             <input className={input} type="password" placeholder="Пароль камеры" autoComplete="new-password"
               {...field("password")} />
             <details className="rounded-xl bg-neutral-50 p-4">
@@ -132,11 +133,12 @@ export default function SetupPage() {
                 </label>
                 <label className="flex flex-col gap-1 text-sm text-neutral-500">
                   RTSP URL основного потока
-                  <input className={input} placeholder="rtsp://192.168.1.10:554/stream1" {...field("rtsp_url")} />
+                  <input className={input} placeholder="rtsp://192.168.1.10:554/stream1" inputMode="url" autoCapitalize="none"
+                    {...field("rtsp_url")} />
                 </label>
                 <label className="flex flex-col gap-1 text-sm text-neutral-500">
                   RTSP URL второго потока, если он есть
-                  <input className={input} {...field("rtsp_sub_url")} />
+                  <input className={input} inputMode="url" autoCapitalize="none" {...field("rtsp_sub_url")} />
                 </label>
               </div>
             </details>

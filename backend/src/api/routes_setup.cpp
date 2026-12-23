@@ -44,14 +44,14 @@ void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::st
                 return json_error(400, "Укажите имя пользователя и пароль");
 
             const std::string username = [&] {
-                try { return std::string(body["username"].s()); }
+                try { return clean_username(body["username"].s()); }
                 catch (const std::exception&) { return std::string(); }
             }();
             const std::string password = [&] {
                 try { return std::string(body["password"].s()); }
                 catch (const std::exception&) { return std::string(); }
             }();
-            if (username.empty() || username.size() > 64)
+            if (username.empty())
                 return json_error(400, "Некорректное имя пользователя");
 
             // H5: все обращения к вложенным полям camera — только через

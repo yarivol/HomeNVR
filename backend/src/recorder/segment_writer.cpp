@@ -15,6 +15,8 @@ extern "C" {
 #include <libavutil/opt.h>
 }
 
+#include "../media/archive_range.hpp"
+
 namespace fs = std::filesystem;
 
 namespace {
@@ -30,6 +32,11 @@ constexpr double kMaxTailSec = 2;
 
 double unix_now() {
     return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// Меняется, только когда часы сервера перевели
+double clock_offset() {
+    return unix_now() - std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 // Имя может быть занято видео с диска, который сейчас не подключён: файла не видно, а строка есть
@@ -83,6 +90,10 @@ double SegmentWriter::elapsed_sec() const {
     return lead_sec_ + std::chrono::duration<double>(std::chrono::steady_clock::now() - opened_).count();
 }
 
+bool SegmentWriter::clock_changed() const {
+    return out_ && std::abs(clock_offset() - clock_offset_) > kMaxStartFixSec;
+}
+
 void SegmentWriter::free_output() {
     if (!out_) return;
     if (out_->pb) avio_closep(&out_->pb);
@@ -104,6 +115,7 @@ bool SegmentWriter::open(AVFormatContext* in, int video_idx, int audio_idx, doub
     video_end_us_ = 0;
     lead_sec_ = lead_sec;
     opened_ = std::chrono::steady_clock::now();
+    clock_offset_ = clock_offset();
     write_errors_ = 0;
 
     meta_ = Meta{};
@@ -349,25 +361,35 @@ void SegmentWriter::recover_unfinished(db::Database& db, const std::string& reco
     struct Row {
         long long id;
         std::string path;
+        double started;
     };
     const auto rows = db.tx([](pqxx::work& w) {
         std::vector<Row> out;
-        for (const auto& r : w.exec("SELECT id, file_path FROM recordings WHERE ended_at IS NULL"))
-            out.push_back({r["id"].as<long long>(), r["file_path"].as<std::string>()});
+        for (const auto& r : w.exec("SELECT id, file_path, EXTRACT(EPOCH FROM started_at)::float8 AS started "
+                                    "FROM recordings WHERE ended_at IS NULL"))
+            out.push_back({r["id"].as<long long>(), r["file_path"].as<std::string>(), r["started"].as<double>()});
         return out;
     });
     for (const auto& row : rows) {
         struct stat st {};
-        const bool exists = stat((fs::path(recordings_path) / row.path).c_str(), &st) == 0;
+        const auto path = (fs::path(recordings_path) / row.path).generic_string();
+        const bool exists = stat(path.c_str(), &st) == 0;
+        // Длина самого видео надёжнее времени файла: если часы сервера перевели уже после
+        // начала записи, архив обещал бы часы видео, которых нет
+        media::VideoInfo info;
+        double duration = 0;
+        if (exists) duration = media::probe_file(path, info, true) == 0 && info.duration > 0
+                                   ? info.duration
+                                   : std::max(0.0, static_cast<double>(st.st_mtime) - row.started);
         db.tx([&](pqxx::work& w) {
             if (!exists || st.st_size == 0)
                 w.exec_params("DELETE FROM recordings WHERE id=$1", row.id);
             else
                 w.exec_params(
                     "UPDATE recordings SET file_size=$2, "
-                    "ended_at=GREATEST(started_at, to_timestamp($3)), "
-                    "duration=GREATEST(started_at, to_timestamp($3)) - started_at WHERE id=$1",
-                    row.id, static_cast<long long>(st.st_size), static_cast<double>(st.st_mtime));
+                    "ended_at=started_at + make_interval(secs => $3), duration=make_interval(secs => $3) "
+                    "WHERE id=$1",
+                    row.id, static_cast<long long>(st.st_size), duration);
         });
     }
     if (!rows.empty())

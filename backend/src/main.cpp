@@ -183,11 +183,16 @@ int main() {
     };
 
     crow::SimpleApp app;
+    // по две строки на каждый запрос: за ними в docker logs не видно важного, а плеер
+    // спрашивает новые куски каждую секунду
+    app.loglevel(crow::LogLevel::Warning);
 
     // Всё, что вылетело из обработчика: клиенту — понятная ошибка в JSON
     app.exception_handler([](crow::response& res) {
         try {
             throw;
+        } catch (const auth::Unauthorized& e) {
+            res = api::json_error(401, e.what());
         } catch (const pqxx::broken_connection& e) {
             spdlog::error("api: {}", e.what());
             res = api::json_error(503, "База данных временно недоступна");

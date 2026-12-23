@@ -290,15 +290,17 @@ void StorageManager::adopt_orphan_files() {
             return;
         }
 
-        // файл, который сейчас пишется, меняется каждые несколько секунд
-        const auto cutoff = fs::file_time_type::clock::now() - kOrphanAge;
+        // Файл, который сейчас пишется, меняется каждые несколько секунд. Дата из
+        // будущего (часы сервера спешили) свежестью не считается
+        const auto now = fs::file_time_type::clock::now();
         std::vector<std::string> orphans;
         std::error_code ec;
         for (fs::recursive_directory_iterator it(recordings_path_, ec), end; !ec && it != end;
              it.increment(ec)) {
             std::error_code ec2;
             if (!it->is_regular_file(ec2) || ec2 || it->path().extension() != ".mp4") continue;
-            if (it->last_write_time(ec2) >= cutoff || ec2) continue;
+            const auto changed = it->last_write_time(ec2);
+            if (ec2 || (changed >= now - kOrphanAge && changed <= now + kOrphanAge)) continue;
             const auto rel = fs::relative(it->path(), recordings_path_, ec2).generic_string();
             if (!ec2 && !known.count(rel)) orphans.push_back(rel);
         }

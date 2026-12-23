@@ -92,13 +92,15 @@ void register_auth_routes(crow::SimpleApp& app, db::Database& db) {
         } catch (const std::exception&) {
             return json_error(400, "Некорректные данные");
         }
-        if (username.size() > 64 || password.size() > 128)
+        if (username.size() > 256 || password.size() > 128)
             return json_error(400, "Некорректные данные");
 
         // ищем пользователя
         auto user = db.tx([&](pqxx::work& w) -> std::optional<std::tuple<int, std::string, bool>> {
+            // пробел в конце добавляет автоподстановка на телефоне
             const auto r = w.exec_params(
-                "SELECT id, password_hash, enabled FROM users WHERE username = $1", username);
+                "SELECT id, password_hash, enabled FROM users WHERE username IN ($1, btrim($1)) "
+                "ORDER BY username = $1 DESC LIMIT 1", username);
             if (r.empty()) return std::nullopt;
             return std::make_tuple(r[0]["id"].as<int>(),
                                    r[0]["password_hash"].as<std::string>(),

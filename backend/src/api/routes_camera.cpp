@@ -228,12 +228,11 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
     // body: {ip, onvif_port, username, password?, rtsp_url?, rtsp_sub_url?}
     CROW_ROUTE(app, "/api/camera/test").methods(crow::HTTPMethod::POST)(
         [&db, &key_hex](const crow::request& req) {
-            if (!auth::require_admin(req, db)) {
-                const bool first_run = db.tx([](pqxx::work& w) {
-                    return w.exec("SELECT 1 FROM users LIMIT 1").empty();
-                });
-                if (!first_run) return json_error(403, "Требуются права администратора");
-            }
+            const bool first_run = db.tx([](pqxx::work& w) {
+                return w.exec("SELECT 1 FROM users LIMIT 1").empty();
+            });
+            if (!first_run && !auth::require_admin(req, db))
+                return json_error(403, "Требуются права администратора");
 
             const auto body = json_object(req);
             if (!body) return json_error(400, "Некорректный JSON");

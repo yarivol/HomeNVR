@@ -52,7 +52,7 @@ finish() {
     echo "--- nginx"; docker logs --tail 10 homenvr-nginx 2>&1
   fi
   [ "${KEEP:-}" = 1 ] || dc down -t 30 >/dev/null 2>&1
-  rm -f "$JAR"
+  rm -f "$JAR" "$JAR.guest"
 }
 trap finish EXIT
 
@@ -94,6 +94,18 @@ check "событие движения с картинкой" until_ok 90 sql_ge
 echo "=== обход всего API"
 bash scripts/smoke_test.sh admin password1 | grep -E 'FAIL|ИТОГ'
 check "smoke_test.sh" test "${PIPESTATUS[0]}" = 0
+check "настройки без входа отправляют на страницу входа" test "$(curl -s -o /dev/null -w '%{http_code}' $BASE/api/admin/users)" = 401
+# пробел в конце дописывает автоподстановка на телефоне
+api -X POST $BASE/api/admin/users -d '{"username":"Ваня ","password":"password2","role":"USER"}' >/dev/null
+guest() { curl -s -b "$JAR.guest" -c "$JAR.guest" -H 'Content-Type: application/json' "$@"; }
+check "вход с пробелом после имени" grep -q '"ok":true' <(guest -X POST $BASE/api/auth/login -d '{"username":"Ваня ","password":"password2"}')
+check "обычный пользователь: настройки закрыты" test "$(guest -o /dev/null -w '%{http_code}' $BASE/api/admin/users)" = 403
+OTHER=$(sql "SELECT id FROM users WHERE username = 'Ваня'")
+api -X PATCH $BASE/api/admin/users/$OTHER -d '{"password":"password3"}' >/dev/null
+check "ему сменили пароль: прежний вход не действует" test "$(guest -o /dev/null -w '%{http_code}' $BASE/api/auth/me)" = 401
+api -X DELETE $BASE/api/admin/users/$OTHER >/dev/null
+api -X PATCH $BASE/api/admin/users/1 -d '{"password":"password1"}' >/dev/null
+check "сменил пароль себе: вход остался" code_is /api/auth/me 200
 
 echo "=== камера с H.265 и звуком AAC"
 T0=$(date -u +%FT%TZ)
@@ -186,13 +198,15 @@ check "предупреждение о ключе снято" body_has /api/came
 
 echo "=== рестарт PostgreSQL"
 RESTARTS=$(docker inspect -f '{{.State.StartedAt}}' homenvr-backend)
+DB_DOWN=$(date -u +%FT%TZ)
 docker stop -t 5 homenvr-postgres >/dev/null
 check "без базы ответ 503, а не «войдите заново»" until_ok 20 code_is /api/auth/me 503
-sleep 10
+sleep 32 # состояние камеры проверяется раз в 30 с
 docker start homenvr-postgres >/dev/null
 check "после возврата базы сессия жива" until_ok 40 code_is /api/auth/me 200
 check "backend при этом не перезапускался" test "$RESTARTS" = "$(docker inspect -f '{{.State.StartedAt}}' homenvr-backend)"
 check "запись не прервалась" status_is recording running
+check "для страницы камера всё это время на связи" bash -c "! docker logs --since $DB_DOWN homenvr-backend 2>&1 | grep -q 'connected -> disconnected'"
 
 echo "=== обрыв камеры"
 docker stop -t 2 homenvr-test-camera >/dev/null
@@ -270,8 +284,13 @@ until_ok 40 sql_is "SELECT count(*) FROM $SMART AND ended_at IS NULL AND extract
 ID=$(sql "SELECT max(id) FROM $SMART")
 KILLED=$(date -u +%FT%TZ)
 docker kill homenvr-backend >/dev/null
+# второй файл: часы сервера отставали на 5 часов, и поправили их уже посреди записи
+LATE=$(sql "INSERT INTO recordings (camera_id, started_at, file_path, codec) SELECT 1, started_at - interval '5 hours', file_path || '.late', 'h264' FROM recordings WHERE id = $ID RETURNING id" | head -1)
+docker run --rm -v "$PWD/data/recordings:/r" alpine cp "/r/$(sql "SELECT file_path FROM recordings WHERE id = $ID")" "/r/$(sql "SELECT file_path FROM recordings WHERE id = $LATE")"
 docker start homenvr-backend >/dev/null
 until_ok 60 sql_is "SELECT count(*) FROM recordings WHERE id = $ID AND ended_at IS NOT NULL" 1
+check "лишних часов в архиве нет" sql_is "SELECT count(*) FROM recordings WHERE id = $LATE AND duration BETWEEN interval '5 s' AND interval '5 min'" 1
+sql "DELETE FROM recordings WHERE id = $LATE" >/dev/null
 check "при отключении питания теряется не больше 4 секунд" sql_is "SELECT count(*) FROM recordings WHERE id = $ID AND ended_at > '$KILLED'::timestamptz - interval '4 s'" 1
 login
 api -X POST $BASE/api/camera/autodetect -d '{}' >/dev/null
@@ -334,11 +353,15 @@ echo "=== база потеряна, а диск полон"
 check "есть что возвращать" until_ok 150 sql_ge "SELECT count(*) FROM recordings WHERE ended_at IS NOT NULL" 1
 docker stop -t 30 homenvr-backend >/dev/null
 on_disk 'find /d/recordings -name "*.mp4" -type f -exec touch -d "$(date -d @$(($(date +%s) - 1200)) +"%F %T")" {} +'
+# часы сервера когда-то спешили на сутки, и один файл остался с датой из будущего
+FILES=$(on_disk 'cd /d/recordings; f=$(find . -name "*.mp4" -type f | head -1)
+  touch -d "$(date -d @$(($(date +%s) + 86400)) +"%F %T")" "$f"; find . -name "*.mp4" -type f | wc -l')
 sql "DELETE FROM recordings; UPDATE system_settings SET value='0.01' WHERE key='max_storage_usage'" >/dev/null
 STARTED=$(date -u +%FT%TZ)
 docker start homenvr-backend >/dev/null
 # иначе самыми старыми считались бы новые видео, и удалялись бы они
 check "сначала файлы возвращены в базу, потом очистка" until_ok 90 bash -c "docker logs --since $STARTED homenvr-backend 2>&1 | grep -E 'возвращено файлов|storage limit reached' | head -1 | grep -q возвращено"
+check "вернулись все файлы, и с датой из будущего тоже: $FILES" bash -c "docker logs --since $STARTED homenvr-backend 2>&1 | grep 'возвращено файлов' | grep -q ': $FILES$'"
 sql "UPDATE system_settings SET value='0.9' WHERE key='max_storage_usage'" >/dev/null
 
 echo "=== остановка"

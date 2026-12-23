@@ -84,8 +84,11 @@ void CameraManager::run() {
             set_state(CameraState::Disconnected);
         }
 
-        const std::string url = current_url();
-        if (url.empty()) {
+        // Запись идёт, значит камера на связи. Адрес тут не спрашиваем: он в базе, и при её
+        // перезапуске работающая камера на странице становилась «недоступной»
+        const bool live = !reloaded && alive_ && alive_();
+        const std::string url = live ? "" : current_url();
+        if (!live && url.empty()) {
             // камера ещё не настроена (setup wizard не завершён)
             set_state(CameraState::Disconnected);
             interruptible_sleep(5);
@@ -93,7 +96,7 @@ void CameraManager::run() {
         }
 
         bool denied = false;
-        if ((!reloaded && alive_ && alive_()) || rtsp::probe(url, 10, &running_, nullptr, &denied)) {
+        if (live || rtsp::probe(url, 10, &running_, nullptr, &denied)) {
             backoff = kReconnectBaseSec;
             rejected_ = false;
             set_state(CameraState::Connected);

@@ -224,9 +224,10 @@ function CameraTab() {
           onChange={(v) => run("", patch({ enabled: v }, v ? "Камера включена" : "Камера выключена, запись остановлена"))} />
       )}
       <Field label="Название"><input {...field("name")} /></Field>
-      <Field label="IP-адрес"><input {...field("ip")} inputMode="decimal" /></Field>
+      {/* не decimal: на русском iPhone в той раскладке запятая вместо точки */}
+      <Field label="IP-адрес"><input {...field("ip")} inputMode="url" autoCapitalize="none" /></Field>
       <Field label="Порт ONVIF"><input {...field("onvif_port")} type="number" min={1} max={65535} /></Field>
-      <Field label="Логин камеры"><input {...field("username")} autoComplete="off" /></Field>
+      <Field label="Логин камеры"><input {...field("username")} autoComplete="off" autoCapitalize="none" /></Field>
       <Field label="Пароль камеры">
         <input {...field("password")} type="password" autoComplete="new-password"
           placeholder={info.configured && !info.key_changed ? "Пусто: не менять" : ""} />
@@ -240,10 +241,10 @@ function CameraTab() {
       <Row label="Основной поток (запись)" value={streamText(main)} />
       <Row label="Второй поток (просмотр и движение)" value={streamText(sub)} />
       <Field label="RTSP URL основного потока" hint="Нужен, если автоматический поиск не сработал">
-        <input {...field("rtsp_url")} placeholder={main ? "Пусто: не менять" : "rtsp://192.168.1.10:554/stream1"} />
+        <input {...field("rtsp_url")} inputMode="url" autoCapitalize="none" placeholder={main ? "Пусто: не менять" : "rtsp://192.168.1.10:554/stream1"} />
       </Field>
       <Field label="RTSP URL второго потока">
-        <input {...field("rtsp_sub_url")} placeholder={sub ? "Пусто: не менять" : ""} />
+        <input {...field("rtsp_sub_url")} inputMode="url" autoCapitalize="none" placeholder={sub ? "Пусто: не менять" : ""} />
       </Field>
       {sub && (
         <button className="self-start text-sm text-red-600 disabled:opacity-40" disabled={busy}
@@ -675,7 +676,7 @@ function UsersTab() {
 
       <hr />
       <form className="flex flex-col gap-3" onSubmit={create}>
-        <input className={input} placeholder="Новый пользователь" autoComplete="off" required maxLength={64}
+        <input className={input} placeholder="Новый пользователь" autoComplete="off" autoCapitalize="none" required maxLength={64}
           value={newName} onChange={(e) => setNewName(e.target.value)} />
         <input className={input} type="password" autoComplete="new-password" minLength={8} required
           placeholder="Пароль (минимум 8 символов)" value={newPass} onChange={(e) => setNewPass(e.target.value)} />
@@ -701,16 +702,20 @@ const STATUS_RU: Record<string, Record<string, string>> = {
 
 function SystemTab() {
   const [status, setStatus] = useState<Record<string, string | number> | null>(null);
+  const [error, setError] = useState("");
 
   useEffect(() => {
-    apiJson<Record<string, string | number>>("/api/system/status").then(setStatus).catch(() => {});
-    const t = setInterval(() => {
-      apiJson<Record<string, string | number>>("/api/system/status").then(setStatus).catch(() => {});
-    }, 10000);
+    const load = () =>
+      apiJson<Record<string, string | number>>("/api/system/status")
+        .then((s) => { setStatus(s); setError(""); })
+        // прежние «ОК» при упавшей базе вводили бы в заблуждение
+        .catch((e) => { setStatus(null); setError(errText(e)); });
+    load();
+    const t = setInterval(load, 10000);
     return () => clearInterval(t);
   }, []);
 
-  if (!status) return <Loading rows={7} />;
+  if (!status) return <Loading error={error} rows={7} />;
 
   const ru = (key: string) => STATUS_RU[key]?.[String(status[key])] ?? String(status[key]);
 
@@ -749,7 +754,7 @@ function SystemTab() {
 const LOG_LEVELS = ["все", "info", "warning", "error", "debug"] as const;
 
 function LogsTab() {
-  const [lines, setLines] = useState<string[]>([]);
+  const [lines, setLines] = useState<string[] | null>(null);
   const [filter, setFilter] = useState<(typeof LOG_LEVELS)[number]>("все");
   const [auto, setAuto] = useState(true);
   const [error, setError] = useState("");
@@ -765,6 +770,8 @@ function LogsTab() {
     const t = setInterval(load, 5000);
     return () => { alive = false; clearInterval(t); };
   }, [auto]);
+
+  if (!lines) return <Loading error={error} rows={8} />;
 
   // фильтр по уровню: строка вида "[...] [info] сообщение"
   const shown = filter === "все"

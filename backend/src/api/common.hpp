@@ -2,6 +2,7 @@
 // Общие мелочи API: ответ с ошибкой, время в JSON, период из query-параметров.
 #include <crow.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <optional>
 #include <string>
@@ -21,6 +22,17 @@ inline crow::json::rvalue json_object(const crow::request& req) {
     auto body = crow::json::load(req.body);
     if (body && body.t() != crow::json::type::Object) return {};
     return body;
+}
+
+// Имя нового пользователя. Пробелы по краям убираем: телефон при автоподстановке добавляет их
+// сам, и войти с таким именем потом не получалось. Пустая строка: имя не годится (длиннее
+// 64 символов, считая русские буквы по одной)
+inline std::string clean_username(const std::string& raw) {
+    const auto from = raw.find_first_not_of(" \t\r\n");
+    if (from == std::string::npos) return {};
+    const std::string name = raw.substr(from, raw.find_last_not_of(" \t\r\n") - from + 1);
+    const auto letters = std::count_if(name.begin(), name.end(), [](char c) { return (c & 0xC0) != 0x80; });
+    return letters <= 64 ? name : std::string();
 }
 
 // timestamptz -> ISO 8601 UTC. Формат ::text ("2026-09-30 18:30:00+00")

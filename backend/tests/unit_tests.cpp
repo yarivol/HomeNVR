@@ -279,6 +279,13 @@ void test_probe_file() {
 }
 
 void test_dates() {
+    CHECK(api::clean_username("  Ваня ") == "Ваня");
+    CHECK(api::clean_username(" \t").empty());
+    std::string longest;
+    for (int i = 0; i < 64; ++i) longest += "я";
+    CHECK(api::clean_username(longest) == longest);
+    CHECK(api::clean_username(longest + "я").empty());
+
     CHECK(api::valid_date_str("2026-02-28"));
     CHECK(api::valid_date_str("2028-02-29"));
     for (const char* bad : {"2026-02-29", "2026-13-01", "2026-00-10", "2026-1-1", "", "2026-01-0a", "1999-01-01"})

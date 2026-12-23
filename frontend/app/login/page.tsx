@@ -53,6 +53,7 @@ export default function LoginPage() {
           className="transition-soft rounded-xl border border-neutral-200 px-4 py-3 outline-none focus:border-neutral-400 focus:shadow-sm"
           placeholder="Имя пользователя"
           autoComplete="username"
+          autoCapitalize="none"
           value={username}
           onChange={(e) => setUsername(e.target.value)}
           required

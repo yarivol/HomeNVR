@@ -31,10 +31,10 @@ public:
     void close();
     bool is_open() const { return out_ != nullptr; }
     double elapsed_sec() const;  // длительность сегмента к этому моменту
+    bool clock_changed() const;  // часы сервера перевели уже после начала сегмента
 
-    // Записи, не закрытые из-за падения/отключения питания: конец берём по
-    // времени последней записи в файл, а не «сейчас» (иначе после ночного
-    // простоя сегмент «длился» всю ночь)
+    // Записи, не закрытые из-за падения/отключения питания: конец берём по длине
+    // самого видео, а не «сейчас» (иначе после ночного простоя сегмент «длился» всю ночь)
     static void recover_unfinished(db::Database& db, const std::string& recordings_path);
 
 private:
@@ -66,6 +66,7 @@ private:
     std::int64_t video_end_us_ = 0;     // метка последнего кадра от начала файла
     double lead_sec_ = 0;
     std::chrono::steady_clock::time_point opened_{};
+    double clock_offset_ = 0;  // часы сервера минус монотонные при открытии
     std::vector<std::int64_t> last_dts_;  // по выходным потокам
     DtsSmoother smoother_;  // видео
     int write_errors_ = 0;

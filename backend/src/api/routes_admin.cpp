@@ -229,14 +229,14 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetecto
                 return json_error(400, "Укажите имя пользователя и пароль");
 
             const std::string username = [&] {
-                try { return std::string(body["username"].s()); }
+                try { return clean_username(body["username"].s()); }
                 catch (const std::exception&) { return std::string(); }
             }();
             const std::string role = [&] {
                 try { return body.has("role") ? std::string(body["role"].s()) : std::string("USER"); }
                 catch (const std::exception&) { return std::string(); }
             }();
-            if (username.empty() || username.size() > 64)
+            if (username.empty())
                 return json_error(400, "Некорректное имя пользователя");
             if (role != "USER" && role != "ADMIN")
                 return json_error(400, "Некорректная роль");
@@ -313,8 +313,10 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetecto
                     if (v_password.has_value()) {
                         w.exec_params("UPDATE users SET password_hash=$1, updated_at=now() WHERE id=$2",
                                       new_hash, id);
-                        // сбрасываем сессии пользователя после смены пароля
-                        w.exec_params("DELETE FROM sessions WHERE user_id=$1", id);
+                        // сбрасываем сессии пользователя после смены пароля. Кроме той, из
+                        // которой его сменили: иначе администратор выкидывал бы сам себя
+                        w.exec_params("DELETE FROM sessions WHERE user_id=$1 AND id::text <> lower($2)", id,
+                                      auth::extract_token(req));
                     }
                     if (v_enabled.has_value())
                         w.exec_params("UPDATE users SET enabled=$1, updated_at=now() WHERE id=$2",

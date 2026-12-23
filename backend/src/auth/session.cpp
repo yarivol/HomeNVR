@@ -70,7 +70,8 @@ std::optional<AuthUser> require_user(const crow::request& req, db::Database& db)
 
 std::optional<AuthUser> require_admin(const crow::request& req, db::Database& db) {
     auto user = authenticate(req, db);
-    if (!user || user->role != "ADMIN") return std::nullopt;
+    if (!user) throw Unauthorized();
+    if (user->role != "ADMIN") return std::nullopt;
     return user;
 }
 
