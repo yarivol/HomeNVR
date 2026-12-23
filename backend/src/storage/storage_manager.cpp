@@ -28,6 +28,9 @@ constexpr double kWarnThreshold = 0.8;
 // Гистерезис очистки: чистим до (порог - 5%), а не до фиксированного
 // значения — иначе при пороге < 0.85 очистка вообще не запустится.
 constexpr double kCleanupHysteresis = 0.05;
+// ...но сверх нужного не больше этой доли архива: на диске, занятом другими файлами,
+// весь архив может быть меньше 5%, и каждая очистка стирала бы его целиком
+constexpr double kCleanupArchiveShare = 0.1;
 constexpr size_t kMaxHlsSessions = 12;
 constexpr auto kOrphanAge = std::chrono::minutes(5);
 constexpr int kMaxDeleteErrors = 3;  // столько файлов не удалилось — дело в диске
@@ -165,7 +168,9 @@ void StorageManager::enforce_limit(const Stats& s) {
     // Место считаем по удалённым файлам, а не по диску: btrfs и ZFS освобождают
     // его с задержкой, и цикл успевал бы снести лишнее
     double usage = s.usage_percent;
-    const double cleanup_target = threshold - kCleanupHysteresis;
+    const double archive_usage =
+        s.total_bytes ? static_cast<double>(s.archive_bytes) / static_cast<double>(s.total_bytes) : 0;
+    const double cleanup_target = threshold - std::min(kCleanupHysteresis, archive_usage * kCleanupArchiveShare);
     while (running_ && usage > cleanup_target && deleted < 1000 && errors < kMaxDeleteErrors) {
         // самый старый закрытый сегмент (текущий не трогаем: ended_at IS NOT NULL).
         // Записи с неподключённого диска места здесь не занимают, а диск ещё вернётся
@@ -203,7 +208,7 @@ void StorageManager::enforce_limit(const Stats& s) {
     }
 
     if (deleted > 0)
-        spdlog::info("storage cleanup: {} segments deleted, usage now {:.0f}%",
+        spdlog::info("storage cleanup: {} segments deleted, usage now {:.1f}%",
                      deleted, usage * 100);
 }
 
