@@ -168,6 +168,7 @@ void test_crypto() {
         CHECK(crypto::decrypt(e, key) == text);
         CHECK(e != crypto::encrypt(text, key));  // новый iv каждый раз
         CHECK(throws([&] { crypto::decrypt(e, other); }));
+        CHECK(!crypto::try_decrypt(e, other) && crypto::try_decrypt(e, key) == text);
     }
     CHECK(throws([&] { crypto::decrypt("мусор", key); }));
 }

@@ -213,6 +213,12 @@ function CameraTab() {
 
   return (
     <div className={card}>
+      {info.key_changed && (
+        <p role="alert" className="text-sm text-red-600">
+          Ключ шифрования сменился, сохранённый пароль камеры больше не прочитать. Введите его заново и нажмите
+          «Найти потоки и сохранить». Если адреса потоков вы указывали вручную, введите и их.
+        </p>
+      )}
       {info.configured && (
         <Toggle label="Камера включена" checked={info.enabled !== false}
           onChange={(v) => run("", patch({ enabled: v }, v ? "Камера включена" : "Камера выключена, запись остановлена"))} />
@@ -223,7 +229,7 @@ function CameraTab() {
       <Field label="Логин камеры"><input {...field("username")} autoComplete="off" /></Field>
       <Field label="Пароль камеры">
         <input {...field("password")} type="password" autoComplete="new-password"
-          placeholder={info.configured ? "Пусто: не менять" : ""} />
+          placeholder={info.configured && !info.key_changed ? "Пусто: не менять" : ""} />
       </Field>
       <button className={btnLight} disabled={busy || !form.ip.trim()}
         onClick={() => run("Ищем камеру…", autodetect)}>

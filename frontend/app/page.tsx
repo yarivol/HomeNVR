@@ -18,6 +18,7 @@ function cameraStatus(c: CameraInfo): { text: string; color: "green" | "red" | "
   if (!c.configured) return { text: "Камера не настроена", color: "gray" };
   if (c.enabled === false) return { text: "Камера выключена в настройках", color: "gray" };
   if (c.status === "connected") return { text: "Подключена", color: "green" };
+  if (c.key_changed) return { text: "Ключ шифрования сменился, введите пароль камеры в настройках заново", color: "red" };
   if (c.rejected) return { text: "Камера не принимает логин или пароль, проверьте их в настройках", color: "red" };
   if (c.status === "reconnecting") return { text: "Переподключение…", color: "red" };
   return { text: "Камера недоступна", color: "red" };
@@ -133,7 +134,7 @@ export default function HomePage() {
 
       {status ? (
         <p className={`flex items-center gap-2 text-sm ${TEXT_COLOR[status.color]}`}>
-          <span className={`inline-block h-2 w-2 rounded-full ${DOT_COLOR[status.color]}`} />
+          <span className={`shrink-0 inline-block h-2 w-2 rounded-full ${DOT_COLOR[status.color]}`} />
           {status.text}
         </p>
       ) : (

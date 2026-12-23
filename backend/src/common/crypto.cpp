@@ -99,6 +99,15 @@ std::string decrypt(const std::string& encoded, const std::string& key_hex) {
     return std::string(reinterpret_cast<char*>(pt.data()), pt.size());
 }
 
+std::optional<std::string> try_decrypt(const std::string& encoded, const std::string& key_hex) {
+    if (encoded.empty()) return "";
+    try {
+        return decrypt(encoded, key_hex);
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
 // ---------- base64 / hex ----------
 
 std::string base64_encode(const unsigned char* data, size_t len) {

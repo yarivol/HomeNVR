@@ -174,6 +174,16 @@ api -X PATCH $BASE/api/camera -d '{"password":"p@ss#1&x"}' >/dev/null
 check "с верным паролем запись сразу вернулась" until_ok 30 status_is recording running
 check "предупреждение о пароле снято" body_has /api/camera '"rejected":false'
 
+echo "=== сменился ключ шифрования"
+docker stop -t 30 homenvr-backend >/dev/null
+openssl rand -hex 32 > data/config/secret_key
+docker start homenvr-backend >/dev/null
+check "причина видна в интерфейсе" until_ok 60 body_has /api/camera '"key_changed":true'
+check "проверка камеры с новым паролем работает" grep -q '"streams_found":true' <(api -X POST $BASE/api/camera/test -d "{$CAM}")
+check "пароль и поиск потоков всё возвращают" grep -q '"ok":true' <(api -X POST $BASE/api/camera/autodetect -d "{$CAM}")
+check "запись снова идёт" until_ok 60 status_is recording running
+check "предупреждение о ключе снято" body_has /api/camera '"key_changed":false'
+
 echo "=== рестарт PostgreSQL"
 RESTARTS=$(docker inspect -f '{{.State.StartedAt}}' homenvr-backend)
 docker stop -t 5 homenvr-postgres >/dev/null

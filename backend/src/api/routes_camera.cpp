@@ -27,7 +27,7 @@ struct Creds {
 };
 
 // Реквизиты камеры из БД (пароль расшифровывается только здесь, во frontend не
-// уходит). nullopt = камера вообще не настроена. Пустой ip — не ошибка: ONVIF
+// уходит). Зашифрованный другим ключом пароль считается незаданным. nullopt = камера вообще не настроена. Пустой ip — не ошибка: ONVIF
 // просто недоступен.
 std::optional<Creds> load_creds(db::Database& db, const std::string& key_hex) {
     return db.tx([&](pqxx::work& w) -> std::optional<Creds> {
@@ -35,7 +35,7 @@ std::optional<Creds> load_creds(db::Database& db, const std::string& key_hex) {
         if (r.empty()) return std::nullopt;
         const auto enc = r[0]["password_encrypted"].as<std::string>();
         return Creds{r[0]["ip_address"].as<std::string>(), r[0]["username"].as<std::string>(),
-                     enc.empty() ? "" : crypto::decrypt(enc, key_hex), r[0]["onvif_port"].as<int>()};
+                     crypto::try_decrypt(enc, key_hex).value_or(""), r[0]["onvif_port"].as<int>()};
     });
 }
 
@@ -54,12 +54,12 @@ std::string saved_url(db::Database& db, const std::string& key_hex, bool is_sub)
     return db.tx([&](pqxx::work& w) -> std::string {
         const auto r = w.exec_params(
             "SELECT rtsp_url_encrypted FROM camera_profiles WHERE camera_id=1 AND is_substream=$1 LIMIT 1", is_sub);
-        return r.empty() ? "" : crypto::decrypt(r[0][0].as<std::string>(), key_hex);
+        return r.empty() ? "" : crypto::try_decrypt(r[0][0].as<std::string>(), key_hex).value_or("");
     });
 }
 
-// Всё, от чего зависит подключение к камере. nullopt — прочитать не вышло (сменили
-// ключ шифрования), тогда считаем, что изменилось всё
+// Всё, от чего зависит подключение к камере. nullopt — прочитать не вышло,
+// тогда считаем, что изменилось всё
 std::optional<std::vector<std::string>> stream_config(db::Database& db, const std::string& key_hex) {
     try {
         const auto c = load_creds(db, key_hex).value_or(Creds{});
@@ -81,7 +81,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                             CameraManager& cam, LiveStream& live,
                             const std::function<void()>& reload_streams) {
     // GET /api/camera — настройки без секретов + текущий статус
-    CROW_ROUTE(app, "/api/camera")([&db, &cam, &live](const crow::request& req) {
+    CROW_ROUTE(app, "/api/camera")([&db, &key_hex, &cam, &live](const crow::request& req) {
         if (!auth::require_user(req, db)) return json_error(401, "Нет авторизации");
 
         crow::json::wvalue res;
@@ -93,7 +93,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
         try {
             db.tx([&](pqxx::work& w) {
                 const auto r = w.exec(
-                    "SELECT id, name, ip_address, onvif_port, username, manufacturer, model, enabled "
+                    "SELECT id, name, ip_address, onvif_port, username, manufacturer, model, enabled, password_encrypted "
                     "FROM camera LIMIT 1");
                 if (r.empty()) {
                     res["configured"] = false;
@@ -110,10 +110,12 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                 res["enabled"] = r[0]["enabled"].as<bool>();
 
                 const auto profiles = w.exec(
-                    "SELECT profile_name, is_substream, width, height, fps, bitrate, codec "
+                    "SELECT profile_name, is_substream, width, height, fps, bitrate, codec, rtsp_url_encrypted "
                     "FROM camera_profiles WHERE camera_id = $1", r[0]["id"].as<int>());
+                bool readable = crypto::try_decrypt(r[0]["password_encrypted"].as<std::string>(), key_hex).has_value();
                 std::vector<crow::json::wvalue> list;
                 for (const auto& p : profiles) {
+                    readable = readable && crypto::try_decrypt(p["rtsp_url_encrypted"].as<std::string>(), key_hex);
                     crow::json::wvalue item;
                     item["name"] = p["profile_name"].as<std::string>();
                     item["is_substream"] = p["is_substream"].as<bool>();
@@ -123,6 +125,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                     list.push_back(std::move(item));
                 }
                 res["profiles"] = std::move(list);
+                res["key_changed"] = !readable;
             });
         } catch (const std::exception& e) {
             spdlog::error("GET /api/camera failed: {}", e.what());
@@ -186,6 +189,11 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
 
                     // пустая строка — удалить поток
                     if (v_rtsp.has_value()) discovery::save_url(w, key_hex, false, *v_rtsp);
+                    // второй поток, зашифрованный прежним ключом, уже не прочитать, а эфир ждал бы его
+                    if (v_rtsp.has_value() && !v_rtsp_sub.has_value())
+                        for (const auto& p : w.exec("SELECT rtsp_url_encrypted FROM camera_profiles "
+                                                    "WHERE camera_id=1 AND is_substream"))
+                            if (!crypto::try_decrypt(p[0].as<std::string>(), key_hex)) v_rtsp_sub = "";
                     if (v_rtsp_sub.has_value()) discovery::save_url(w, key_hex, true, *v_rtsp_sub);
                 });
             } catch (const pqxx::data_exception&) {

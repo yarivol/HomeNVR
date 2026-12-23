@@ -4,6 +4,7 @@ export interface CameraInfo {
   name?: string;
   status: string;
   rejected?: boolean; // логин или пароль камере не подошёл
+  key_changed?: boolean; // пароль и адреса зашифрованы другим ключом
   unplayable_codec?: string; // браузер такое видео не покажет
   ip_address?: string;
   onvif_port?: number;

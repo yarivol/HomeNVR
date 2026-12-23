@@ -135,8 +135,8 @@ SetVideoEncoderConfiguration с проверкой применения; пок�
 См. [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 ```bash
-cp .env.example .env
-mkdir -p data/config && openssl rand -hex 32 > data/config/secret_key
+cp -n .env.example .env
+mkdir -p data/config && [ -s data/config/secret_key ] || openssl rand -hex 32 > data/config/secret_key
 docker compose up -d --build
 ```
 

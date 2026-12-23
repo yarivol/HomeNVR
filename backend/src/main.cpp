@@ -8,6 +8,7 @@
 #include <spdlog/sinks/rotating_file_sink.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -114,9 +115,15 @@ int main() {
                 prefer_sub);
             if (r.empty()) return "";
             const auto pass = r[0]["password_encrypted"].as<std::string>();
-            return rtsp::with_credentials(
-                crypto::decrypt(r[0]["rtsp_url_encrypted"].as<std::string>(), key_hex),
-                r[0]["username"].as<std::string>(), pass.empty() ? "" : crypto::decrypt(pass, key_hex));
+            const auto url = crypto::try_decrypt(r[0]["rtsp_url_encrypted"].as<std::string>(), key_hex);
+            const auto password = crypto::try_decrypt(pass, key_hex);
+            if (!url || !password) {
+                static std::atomic<bool> warned{false};
+                if (!warned.exchange(true))
+                    spdlog::error("camera: пароль и адреса потоков зашифрованы другим ключом (data/config/secret_key)");
+                return "";
+            }
+            return rtsp::with_credentials(*url, r[0]["username"].as<std::string>(), *password);
         });
     };
     // запись — основной поток; движение и live — суб-поток, если он есть (ТЗ §73.3)
