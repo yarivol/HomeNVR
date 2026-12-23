@@ -6,10 +6,20 @@ cd "$(dirname "$0")/.."
 [ $# -eq 1 ] && [ -f "$1" ] || { echo "usage: $0 <backup.tar.gz>"; exit 1; }
 BACKUP="$1"
 
-load_env() {
-  if [ -f .env ]; then set -a; . ./.env; set +a; fi
-  PGUSER="${POSTGRES_USER:-homenvr}"
-  PGDB="${POSTGRES_DB:-homenvr}"
+# Запускает базу с текущим .env и берёт имя и пароль у контейнера. Том postgres мог
+# быть создан с другим паролем (восстановление на новой машине): приводим его к .env
+start_postgres() {
+  docker compose up -d postgres
+  PGUSER=$(docker exec homenvr-postgres printenv POSTGRES_USER)
+  PGDB=$(docker exec homenvr-postgres printenv POSTGRES_DB)
+  local pass
+  pass=$(docker exec homenvr-postgres printenv POSTGRES_PASSWORD)
+  for i in $(seq 1 30); do
+    docker exec homenvr-postgres pg_isready -U "$PGUSER" -d "$PGDB" -q && break
+    sleep 2
+  done
+  echo "ALTER USER :\"u\" PASSWORD :'p'" |
+    docker exec -i homenvr-postgres psql -q -U "$PGUSER" -d "$PGDB" -v u="$PGUSER" -v p="$pass"
 }
 
 TMP=$(mktemp -d)
@@ -43,21 +53,9 @@ if ! cmp -s "$TMP/nginx.conf" nginx/nginx.conf; then
   cp "$TMP/nginx.conf" nginx/nginx.conf.from-backup
   echo "    nginx.conf в бэкапе другой, сохранён как nginx/nginx.conf.from-backup"
 fi
-load_env  # имя базы и пароль теперь из бэкапа
 
 echo "==> PostgreSQL restore"
-docker compose up -d postgres
-# ждём готовности
-for i in $(seq 1 30); do
-  docker exec homenvr-postgres pg_isready -U "$PGUSER" -d "$PGDB" -q && break
-  sleep 2
-done
-# том postgres мог быть создан с другим паролем (восстановление на новой
-# машине) — приводим его к паролю из восстановленного .env
-if [ -n "${POSTGRES_PASSWORD:-}" ]; then
-  echo "ALTER USER :\"u\" PASSWORD :'p'" |
-    docker exec -i homenvr-postgres psql -q -U "$PGUSER" -d "$PGDB" -v u="$PGUSER" -v p="$POSTGRES_PASSWORD"
-fi
+start_postgres  # имя базы и пароль теперь из бэкапа
 docker cp "$TMP/homenvr.dump" homenvr-postgres:/tmp/homenvr.dump
 # одной транзакцией: при ошибке база остаётся прежней, а не наполовину стёртой
 if ! docker exec homenvr-postgres pg_restore -U "$PGUSER" -d "$PGDB" --clean --if-exists --single-transaction /tmp/homenvr.dump; then
@@ -65,9 +63,7 @@ if ! docker exec homenvr-postgres pg_restore -U "$PGUSER" -d "$PGDB" --clean --i
   cp -r "$OLD/config/." data/config/
   if [ -f "$OLD/env" ]; then
     cp "$OLD/env" .env
-    load_env
-    echo "ALTER USER :\"u\" PASSWORD :'p'" |
-      docker exec -i homenvr-postgres psql -q -U "$PGUSER" -d "$PGDB" -v u="$PGUSER" -v p="$POSTGRES_PASSWORD"
+    start_postgres
   fi
   docker compose up -d
   exit 1

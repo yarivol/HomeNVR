@@ -53,7 +53,11 @@ services:
     build: ./backend
     container_name: homenvr-backend
     environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      # логин и пароль отдельно: внутри адреса @, /, # и % в пароле его ломали
+      DATABASE_URL: postgresql://postgres:5432
+      PGUSER: ${POSTGRES_USER}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: ${POSTGRES_DB}
       RECORDINGS_PATH: /data/recordings
       THUMBNAILS_PATH: /data/thumbnails
       EXPORTS_PATH: /data/exports

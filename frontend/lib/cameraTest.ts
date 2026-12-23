@@ -1,6 +1,6 @@
 export interface CameraTest {
   onvif?: { ok: boolean; manufacturer?: string; model?: string; streams_found?: boolean };
-  rtsp?: { ok: boolean; unplayable_codec?: string };
+  rtsp?: { ok: boolean; rejected?: boolean; unplayable_codec?: string };
   rtsp_sub?: { ok: boolean };
 }
 
@@ -16,7 +16,9 @@ export function cameraTestText(r: CameraTest): string {
   const video = !r.rtsp
     ? "Адрес видеопотока не найден, укажите RTSP URL вручную."
     : !r.rtsp.ok
-      ? "Видеопоток не открывается."
+      ? r.rtsp.rejected
+        ? "Логин или пароль не подходит. Если он верный, подождите полчаса: после нескольких ошибок камера могла заблокировать вход."
+        : "Видеопоток не открывается."
       : r.rtsp.unplayable_codec
         ? unplayableText(r.rtsp.unplayable_codec)
         : "Видео идёт.";

@@ -79,6 +79,7 @@ bool can_connect(const std::string& host_port) {
     if (!curl) return false;
     curl_easy_setopt(curl, CURLOPT_URL, ("http://" + host_port).c_str());
     curl_easy_setopt(curl, CURLOPT_CONNECT_ONLY, 1L);
+    curl_easy_setopt(curl, CURLOPT_NOPROXY, "*");  // камера в локальной сети, прокси из Docker ей не нужен
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 3L);
     const bool ok = curl_easy_perform(curl) == CURLE_OK;
@@ -456,6 +457,7 @@ std::string OnvifClient::send(const std::string& url, const std::string& envelop
 
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, envelope.c_str());
+    curl_easy_setopt(curl, CURLOPT_NOPROXY, "*");  // камера в локальной сети, прокси из Docker ей не нужен
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);  // таймауты DNS без SIGALRM — мы многопоточные
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);

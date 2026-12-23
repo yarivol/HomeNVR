@@ -4,10 +4,14 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <utility>
+#include <vector>
 
 #include "../auth/session.hpp"
 #include "../exporter/exporter.hpp"
@@ -43,6 +47,28 @@ crow::response serve_file(const std::string& dir, const std::string& file) {
         res.set_header("Cache-Control", "no-cache");  // init.mp4 меняется вместе с камерой
     }
     return res;
+}
+
+// Копии для просмотра могут лежать на одном диске с базой (архив на отдельном), и
+// заполнить его нельзя. Если тесно, убираем старые копии, их уже досмотрели
+bool make_room(const std::string& hls_path, long long need) {
+    namespace fs = std::filesystem;
+    if (media::has_space(hls_path, need)) return true;
+    std::vector<std::pair<fs::file_time_type, fs::path>> old;
+    std::error_code ec;
+    const auto fresh = fs::file_time_type::clock::now() - std::chrono::minutes(15);
+    for (const auto& entry : fs::directory_iterator(hls_path, ec)) {
+        std::error_code ec2;
+        const auto t = entry.last_write_time(ec2);
+        if (!ec2 && t < fresh) old.emplace_back(t, entry.path());
+    }
+    std::sort(old.begin(), old.end());
+    for (const auto& [time, path] : old) {
+        std::error_code ec2;
+        fs::remove_all(path, ec2);
+        if (media::has_space(hls_path, need)) return true;
+    }
+    return false;
 }
 
 std::string random_token() {
@@ -152,6 +178,11 @@ void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& ex
             // сессия — копия видео на диске; длинные периоды плеер берёт кусками
             if (range.duration() > kMaxSessionSec)
                 return json_error(400, "Период для просмотра слишком длинный (максимум 2 часа)");
+
+            if (!make_room(hls_path, range.bytes())) {
+                spdlog::error("archive session: мало места в {}", hls_path);
+                return json_error(503, "На сервере кончилось место на диске, просмотр архива недоступен");
+            }
 
             const std::string token = random_token();
             const auto dir = std::filesystem::path(hls_path) / token;

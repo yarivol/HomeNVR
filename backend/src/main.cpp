@@ -120,8 +120,9 @@ int main() {
         });
     };
     // запись — основной поток; движение и live — суб-поток, если он есть (ТЗ §73.3)
-    auto main_rtsp_url = [camera_url] { return camera_url(false); };
-    auto sub_rtsp_url = [camera_url] { return camera_url(true); };
+    // Пока камера не принимает пароль, стучится к ней только менеджер камеры
+    auto main_rtsp_url = [camera_url, &cam] { return cam.rejected() ? "" : camera_url(false); };
+    auto sub_rtsp_url = [camera_url, &cam] { return cam.rejected() ? "" : camera_url(true); };
     // Рекордер (Phase 3): пишет сегменты по 5 минут, stream copy
     SegmentRecorder recorder(db, cfg.recordings_path);
     recorder.set_event_callback([&ws_hub](const std::string& event, const std::string& payload) {
@@ -130,7 +131,7 @@ int main() {
     recorder.set_url_provider(main_rtsp_url);
     recorder.start();
 
-    cam.set_url_provider(main_rtsp_url);
+    cam.set_url_provider([camera_url] { return camera_url(false); });
     cam.set_alive_check([&recorder] { return recorder.receiving(); });
     cam.start();
 
@@ -168,8 +169,8 @@ int main() {
     exporter.start();
 
     const std::function<void()> reload_streams = [&] {
+        cam.reload();  // первым: снимает запрет после неверного пароля
         recorder.reload();
-        cam.reload();
         motion.reload();
         live.reload();
     };

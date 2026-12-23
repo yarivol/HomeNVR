@@ -10,6 +10,9 @@ namespace {
 constexpr int kCheckIntervalSec = 30;    // мониторинг живого потока
 constexpr int kReconnectBaseSec = 5;     // стартовый backoff
 constexpr int kReconnectMaxSec  = 60;    // максимальный backoff
+// неверный пароль сам не исправится, а частые попытки кончаются блокировкой
+constexpr int kRejectedBaseSec = 30;
+constexpr int kRejectedMaxSec  = 300;
 }  // namespace
 
 std::string CameraManager::state_str() const {
@@ -32,6 +35,7 @@ void CameraManager::stop() {
 }
 
 void CameraManager::reload() {
+    rejected_ = false;
     reload_requested_ = true;
 }
 
@@ -76,6 +80,7 @@ void CameraManager::run() {
         if (reloaded) {
             spdlog::info("camera settings changed, reconnecting");
             backoff = kReconnectBaseSec;
+            rejected_ = false;
             set_state(CameraState::Disconnected);
         }
 
@@ -87,16 +92,21 @@ void CameraManager::run() {
             continue;
         }
 
-        if ((!reloaded && alive_ && alive_()) || rtsp::probe(url, 10, &running_)) {
+        bool denied = false;
+        if ((!reloaded && alive_ && alive_()) || rtsp::probe(url, 10, &running_, nullptr, &denied)) {
             backoff = kReconnectBaseSec;
+            rejected_ = false;
             set_state(CameraState::Connected);
             interruptible_sleep(kCheckIntervalSec);
         } else {
+            if (denied && !rejected_) backoff = kRejectedBaseSec;
+            if (!denied && rejected_) backoff = kReconnectBaseSec;
+            rejected_ = denied;
             set_state(CameraState::Disconnected);
             spdlog::warn("camera lost, reconnecting in {}s", backoff);
             set_state(CameraState::Reconnecting);
             interruptible_sleep(backoff);
-            backoff = std::min(backoff * 2, kReconnectMaxSec);
+            backoff = std::min(backoff * 2, denied ? kRejectedMaxSec : kReconnectMaxSec);
         }
     }
     set_state(CameraState::Disconnected);

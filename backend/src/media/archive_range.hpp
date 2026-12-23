@@ -13,7 +13,8 @@ struct RangePart {
     double in = 0;         // с какой секунды сегмента
     double out = 0;        // по какую
     double wall_start = 0; // unix-время начала куска
-    long long size = 0;    // размер файла целиком
+    double total = 0;      // длительность файла целиком
+    long long size = 0;    // сколько примерно займёт этот кусок
 };
 
 struct ArchiveRange {
@@ -31,6 +32,9 @@ struct ArchiveRange {
 // звуком в один файл не склеить: на смене формата период обрывается, см. next_wall.
 ArchiveRange find_range(db::Database& db, const std::string& recordings_path,
                         const std::string& start, const std::string& end);
+
+// Хватит ли места в каталоге, чтобы осталось и базе, и записи
+bool has_space(const std::string& dir, long long need);
 
 // Склейка кусков через ffmpeg concat (stream copy). output_args — всё, что
 // после "-c copy", включая выходной файл.

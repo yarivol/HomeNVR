@@ -86,6 +86,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
 
         crow::json::wvalue res;
         res["status"] = cam.state_str();
+        res["rejected"] = cam.rejected();
         const std::string unplayable = live.unplayable_codec();
         if (!unplayable.empty()) res["unplayable_codec"] = media::codec_title(unplayable);
 
@@ -277,8 +278,10 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
             if (rtsp_url.empty() && found.main) rtsp_url = found.main->url;
             if (!rtsp_url.empty()) {
                 std::string codec;
-                const bool ok = rtsp::probe(rtsp::with_credentials(rtsp_url, c.user, c.pass), 10, nullptr, &codec);
+                bool rejected = false;
+                const bool ok = rtsp::probe(rtsp::with_credentials(rtsp_url, c.user, c.pass), 10, nullptr, &codec, &rejected);
                 res["rtsp"]["ok"] = ok;
+                res["rtsp"]["rejected"] = rejected;
                 if (ok && !media::browser_plays(codec)) res["rtsp"]["unplayable_codec"] = media::codec_title(codec);
                 if (!ok) res["rtsp"]["error"] = "Не удалось подключиться к потоку";
                 // без второго потока всё работает с основного, но знать об этом надо

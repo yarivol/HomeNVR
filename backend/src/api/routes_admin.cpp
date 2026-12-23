@@ -30,19 +30,21 @@ enum class SettingKind { Number, Bool, Mode, Zones };
 struct SettingRule {
     SettingKind kind;
     double min = 0, max = 0;
+    const char* title = "";
+    bool percent = false;  // в интерфейсе это проценты, в базе доля
 };
 
 const std::unordered_map<std::string, SettingRule> kSettingsRules = {
     {"recording_mode",       {SettingKind::Mode}},
-    {"segment_duration_sec", {SettingKind::Number, 60, 3600}},
-    {"pre_buffer_sec",       {SettingKind::Number, 0, 60}},
-    {"max_storage_usage",    {SettingKind::Number, 0.5, 0.95}},
-    {"min_free_space",       {SettingKind::Number, 0.05, 0.5}},
+    {"segment_duration_sec", {SettingKind::Number, 60, 3600, "Длительность одного файла, сек"}},
+    {"pre_buffer_sec",       {SettingKind::Number, 0, 60, "Запас до начала движения, сек"}},
+    {"max_storage_usage",    {SettingKind::Number, 0.5, 0.95, "Максимальное заполнение диска, %", true}},
+    {"min_free_space",       {SettingKind::Number, 0.05, 0.5, "Минимальный свободный объём, %", true}},
     {"overwrite_enabled",    {SettingKind::Bool}},
     {"motion_enabled",       {SettingKind::Bool}},
-    {"motion_sensitivity",   {SettingKind::Number, 0.0, 1.0}},
-    {"motion_min_event_sec", {SettingKind::Number, 1, 300}},
-    {"motion_cooldown_sec",  {SettingKind::Number, 0, 600}},
+    {"motion_sensitivity",   {SettingKind::Number, 0.0, 1.0, "Чувствительность, %", true}},
+    {"motion_min_event_sec", {SettingKind::Number, 1, 300, "Минимальная длительность события, сек"}},
+    {"motion_cooldown_sec",  {SettingKind::Number, 0, 600, "Пауза между событиями, сек"}},
     {"motion_zones_detect",  {SettingKind::Zones}},
     {"motion_zones_ignore",  {SettingKind::Zones}},
 };
@@ -58,9 +60,12 @@ std::string validate_setting(const std::string& key, const crow::json::rvalue& v
         switch (rule.kind) {
             case SettingKind::Number: {
                 const double x = v.d();
-                if (!std::isfinite(x) || x < rule.min || x > rule.max)
-                    return key + ": ожидается число " + std::to_string(rule.min) +
-                           "..." + std::to_string(rule.max);
+                if (!std::isfinite(x) || x < rule.min || x > rule.max) {
+                    const auto shown = [&](double limit) {
+                        return std::to_string(std::lround(rule.percent ? limit * 100 : limit));
+                    };
+                    return std::string(rule.title) + ": от " + shown(rule.min) + " до " + shown(rule.max);
+                }
                 return {};
             }
             case SettingKind::Bool: {

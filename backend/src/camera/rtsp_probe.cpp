@@ -7,13 +7,14 @@
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/dict.h>
+#include <libavutil/error.h>
 }
 
 namespace rtsp {
 
 // URL содержит credentials — никогда не логируем его (ТЗ §58)
 bool probe(const std::string& url, int timeout_sec, const std::atomic<bool>* keep_running,
-           std::string* codec) {
+           std::string* codec, bool* rejected) {
     AVFormatContext* fmt = avformat_alloc_context();
     if (!fmt) return false;
 
@@ -29,7 +30,10 @@ bool probe(const std::string& url, int timeout_sec, const std::atomic<bool>* kee
     irq.arm_seconds(timeout_sec + 5);
 
     bool ok = false;
-    if (avformat_open_input(&fmt, url.c_str(), nullptr, &opts) == 0) {
+    const int rc = avformat_open_input(&fmt, url.c_str(), nullptr, &opts);
+    const bool denied = rc == AVERROR_HTTP_UNAUTHORIZED || rc == AVERROR_HTTP_FORBIDDEN;
+    if (rejected) *rejected = denied;
+    if (rc == 0) {
         if (avformat_find_stream_info(fmt, nullptr) >= 0) {
             AVPacket* pkt = av_packet_alloc();
             // ждём первый видеопакет, пока не выйдет время. Считать пакеты нельзя:
@@ -49,7 +53,7 @@ bool probe(const std::string& url, int timeout_sec, const std::atomic<bool>* kee
             spdlog::warn("rtsp probe: no stream info");
         }
     } else {
-        spdlog::warn("rtsp probe: connection failed");
+        spdlog::warn("rtsp probe: {}", denied ? "camera rejected login or password" : "connection failed");
     }
 
     av_dict_free(&opts);

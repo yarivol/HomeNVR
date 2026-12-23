@@ -20,6 +20,7 @@ namespace fs = std::filesystem;
 namespace media {
 
 constexpr double kMinPartSec = 0.2;
+constexpr double kReserveBytes = 300.0 * 1024 * 1024;
 
 namespace {
 // Конец последнего видеокадра, сек. Отрицательное — код ошибки чтения
@@ -101,14 +102,15 @@ ArchiveRange find_range(db::Database& db, const std::string& recordings_path,
                 "SELECT file_path, "
                 "  EXTRACT(EPOCH FROM GREATEST(started_at, $1::timestamptz))::float8 AS wall, "
                 "  EXTRACT(EPOCH FROM GREATEST($1::timestamptz - started_at, interval '0'))::float8 AS t_in, "
-                "  EXTRACT(EPOCH FROM LEAST(COALESCE(ended_at, now()), $2::timestamptz) - started_at)::float8 AS t_out "
+                "  EXTRACT(EPOCH FROM LEAST(COALESCE(ended_at, now()), $2::timestamptz) - started_at)::float8 AS t_out, "
+                "  EXTRACT(EPOCH FROM COALESCE(ended_at, now()) - started_at)::float8 AS total "
                 "FROM recordings WHERE camera_id=1 AND started_at < $2::timestamptz "
                 "  AND COALESCE(ended_at, now()) > $1::timestamptz ORDER BY started_at",
                 start, end);
             for (const auto& row : r)
                 out.push_back({(fs::path(recordings_path) / row["file_path"].as<std::string>()).generic_string(),
                                row["t_in"].as<double>(), row["t_out"].as<double>(),
-                               row["wall"].as<double>(), 0});
+                               row["wall"].as<double>(), row["total"].as<double>(), 0});
             return out;
         });
     } catch (const pqxx::data_exception&) {
@@ -137,10 +139,17 @@ ArchiveRange find_range(db::Database& db, const std::string& recordings_path,
         }
         range.codec = info.codec;
         range.format = info.format;
-        p.size = static_cast<long long>(size);
+        const double share = p.total > 0 ? std::min(1.0, (p.out - p.in) / p.total) : 1.0;
+        p.size = static_cast<long long>(static_cast<double>(size) * share);
         range.parts.push_back(std::move(p));
     }
     return range;
+}
+
+bool has_space(const std::string& dir, long long need) {
+    std::error_code ec;
+    const auto space = fs::space(dir, ec);
+    return ec || static_cast<double>(space.available) >= static_cast<double>(need) + kReserveBytes;
 }
 
 bool render(const ArchiveRange& range, const std::string& list_file,

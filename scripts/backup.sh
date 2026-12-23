@@ -7,10 +7,10 @@ set -euo pipefail
 umask 077  # внутри ключ шифрования и пароли — не для чужих глаз
 cd "$(dirname "$0")/.."
 
-# подхватываем креды postgres из .env
-[ -f .env ] && { set -a; . ./.env; set +a; }
-PGUSER="${POSTGRES_USER:-homenvr}"
-PGDB="${POSTGRES_DB:-homenvr}"
+# имя базы спрашиваем у контейнера: .env не bash-скрипт, пароль со скобкой или
+# амперсандом обрывал бэкап
+PGUSER=$(docker exec homenvr-postgres printenv POSTGRES_USER)
+PGDB=$(docker exec homenvr-postgres printenv POSTGRES_DB)
 
 STAMP=$(date +%Y%m%d-%H%M%S)
 OUT_DIR="data/backups"

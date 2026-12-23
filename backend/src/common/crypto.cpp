@@ -58,7 +58,7 @@ std::string load_key_hex(const std::string& path) {
     if (!f) throw std::runtime_error("cannot open secret key file: " + path);
     std::string hex;
     f >> hex;
-    if (hex.size() != kKeyLen * 2)
+    if (hex.size() != kKeyLen * 2 || hex.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
         throw std::runtime_error("secret key must be 32 bytes hex (64 chars)");
     return hex;
 }

@@ -32,6 +32,10 @@ public:
 
     CameraState state() const { return state_; }
     std::string state_str() const;
+    // Камера не приняла логин или пароль. Остальным подключаться нельзя: после
+    // нескольких неудач подряд многие камеры блокируют адрес на полчаса, и тогда
+    // не подходит уже и верный пароль
+    bool rejected() const { return rejected_; }
 
 private:
     void run();
@@ -47,6 +51,7 @@ private:
     std::atomic<CameraState> state_{CameraState::Disconnected};
     std::atomic<bool> running_{false};
     std::atomic<bool> reload_requested_{false};
+    std::atomic<bool> rejected_{false};
     std::thread thread_;
     std::mutex mutex_;
 };

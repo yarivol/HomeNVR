@@ -57,7 +57,8 @@ finish() {
 trap finish EXIT
 
 echo "=== запуск"
-cp .env.example .env
+# надёжный пароль со всем, что ломает адреса и bash-скрипты
+{ grep -v PASSWORD= .env.example; echo "POSTGRES_PASSWORD='p@s/w#r%d\$x&(1'"; } > .env
 mkdir -p data/config && openssl rand -hex 32 > data/config/secret_key
 dc up -d --build || exit 1
 check "система поднялась" until_ok 180 code_is /health 200
@@ -160,6 +161,19 @@ check "эфир не показывает застывшие секунды" unt
 api -X POST $BASE/api/camera/autodetect -d '{}' >/dev/null
 check "обычная камера снова пишется" until_ok 60 status_is recording running
 
+echo "=== неверный пароль камеры"
+SINCE=$(date -u +%FT%TZ)
+api -X PATCH $BASE/api/camera -d '{"password":"не тот"}' >/dev/null
+check "причина видна в интерфейсе" until_ok 40 body_has /api/camera '"rejected":true'
+check "проверка камеры называет причину" grep -q '"rejected":true' <(api -X POST $BASE/api/camera/test -d '{}')
+sleep 40
+# камеры блокируют адрес после нескольких неудач, раньше их набиралось больше двадцати в минуту
+TRIES=$(docker logs --since "$SINCE" homenvr-backend 2>&1 | grep -cE 'cannot open|rtsp probe:')
+check "к камере не ломимся ($TRIES попыток)" test "$TRIES" -le 9
+api -X PATCH $BASE/api/camera -d '{"password":"p@ss#1&x"}' >/dev/null
+check "с верным паролем запись сразу вернулась" until_ok 30 status_is recording running
+check "предупреждение о пароле снято" body_has /api/camera '"rejected":false'
+
 echo "=== рестарт PostgreSQL"
 RESTARTS=$(docker inspect -f '{{.State.StartedAt}}' homenvr-backend)
 docker stop -t 5 homenvr-postgres >/dev/null
@@ -251,6 +265,22 @@ sql "UPDATE system_settings SET value='0.01' WHERE key='max_storage_usage'" >/de
 check "старые записи удалены" until_ok 90 sql_is "SELECT count(*) FROM recordings WHERE ended_at < '$OLD' AND file_path <> 'camera/stuck.mp4'" 0
 check "файл не удалился: запись о нём цела" sql_is "SELECT count(*) FROM recordings WHERE file_path='camera/stuck.mp4'" 1
 sql "UPDATE system_settings SET value='0.9' WHERE key='max_storage_usage'" >/dev/null
+check "неверная настройка объяснена словами" grep -q 'от 50 до 95' \
+  <(api -X PATCH $BASE/api/admin/settings -d '{"max_storage_usage":0.1}')
+api -X PATCH $BASE/api/admin/settings -d '{"recording_mode":"continuous"}' >/dev/null
+# оставляем на диске 200 МБ и старую копию для просмотра на 500 МБ
+sql "UPDATE system_settings SET value='false' WHERE key='overwrite_enabled'" >/dev/null
+watch_last() { code -X POST -H 'Content-Type: application/json' $BASE/api/archive/session \
+  -d "{\"start\":\"$(date -u -d '-15 sec' +%FT%TZ)\",\"end\":\"$(date -u -d '-5 sec' +%FT%TZ)\"}"; }
+until_ok 60 sql_ge "SELECT extract(epoch FROM now() - started_at)::int FROM recordings WHERE ended_at IS NULL" 20
+on_disk 'mkdir -p /d/hls/old && fallocate -l 500M /d/hls/old/x && touch -d "$(date -d @$(($(date +%s) - 3600)) +"%F %T")" /d/hls/old
+  fallocate -l $(($(df -k /d | awk "END { print \$4 }") - 204800))K /d/fill'
+check "мало места: старая копия убрана, архив открылся" test "$(watch_last)" = 200
+check "старой копии нет" bash -c '! docker exec homenvr-backend test -e /data/hls/old'
+on_disk 'fallocate -l 500M /d/fill2'
+check "места нет совсем: просмотр отказан, база цела" test "$(watch_last)" = 503
+on_disk 'rm -f /d/fill /d/fill2'
+sql "UPDATE system_settings SET value='true' WHERE key='overwrite_enabled'" >/dev/null
 
 echo "=== остановка"
 docker stop -t 30 homenvr-backend >/dev/null

@@ -70,7 +70,10 @@ Exporter::Created Exporter::create(const std::string& start_iso, const std::stri
             if (!r[0][0].as<bool>())
                 throw std::invalid_argument("Конец должен быть позже начала, период не больше суток");
         });
-        const double next = media::find_range(db_, recordings_path_, start_iso, end_iso).next_wall;
+        const auto range = media::find_range(db_, recordings_path_, start_iso, end_iso);
+        if (!media::has_space(exports_path_, range.bytes() * 2))
+            throw std::invalid_argument("На сервере мало места на диске, выберите период короче");
+        const double next = range.next_wall;
         const auto id = db_.tx([&](pqxx::work& w) {
             return w.exec_params(
                         "INSERT INTO exports (camera_id, start_time, end_time, status, expires_at) "
@@ -121,9 +124,7 @@ void Exporter::process(long long id, const std::string& start_iso, const std::st
 
         // экспорт не должен забить диск и остановить запись. x2 — faststart
         // переписывает файл вторым проходом
-        std::error_code ec;
-        const auto space = fs::space(exports_path_, ec);
-        if (!ec && static_cast<double>(range.bytes()) * 2 > static_cast<double>(space.available))
+        if (!media::has_space(exports_path_, range.bytes() * 2))
             throw std::runtime_error("not enough disk space");
 
         const std::string list = exports_path_ + "/list_" + std::to_string(id) + ".txt";
