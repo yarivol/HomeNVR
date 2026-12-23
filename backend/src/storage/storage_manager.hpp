@@ -60,7 +60,8 @@ private:
     int cycle_count_ = 0;
     // последняя запись с неподключённого диска, 0 — архив на месте
     std::atomic<long long> missing_up_to_id_{0};
-    bool adopt_more_ = false;  // за цикл разобраны не все файлы
+    bool adopt_more_ = false;     // за цикл разобраны не все файлы
+    bool adopt_waiting_ = false;  // камера ещё не настроена, возвращать файлы некуда
 
     EventFn event_fn_;
     std::atomic<bool> running_{false};

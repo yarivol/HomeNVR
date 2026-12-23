@@ -330,6 +330,17 @@ check "места нет совсем: просмотр отказан, база
 on_disk 'rm -f /d/fill /d/fill2'
 sql "UPDATE system_settings SET value='true' WHERE key='overwrite_enabled'" >/dev/null
 
+echo "=== база потеряна, а диск полон"
+check "есть что возвращать" until_ok 150 sql_ge "SELECT count(*) FROM recordings WHERE ended_at IS NOT NULL" 1
+docker stop -t 30 homenvr-backend >/dev/null
+on_disk 'find /d/recordings -name "*.mp4" -type f -exec touch -d "$(date -d @$(($(date +%s) - 1200)) +"%F %T")" {} +'
+sql "DELETE FROM recordings; UPDATE system_settings SET value='0.01' WHERE key='max_storage_usage'" >/dev/null
+STARTED=$(date -u +%FT%TZ)
+docker start homenvr-backend >/dev/null
+# иначе самыми старыми считались бы новые видео, и удалялись бы они
+check "сначала файлы возвращены в базу, потом очистка" until_ok 90 bash -c "docker logs --since $STARTED homenvr-backend 2>&1 | grep -E 'возвращено файлов|storage limit reached' | head -1 | grep -q возвращено"
+sql "UPDATE system_settings SET value='0.9' WHERE key='max_storage_usage'" >/dev/null
+
 echo "=== остановка"
 docker stop -t 30 homenvr-backend >/dev/null
 check "все записи закрыты" sql_is "SELECT count(*) FROM recordings WHERE ended_at IS NULL" 0

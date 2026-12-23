@@ -276,6 +276,7 @@ void StorageManager::cleanup_hls_sessions() {
 // PostgreSQL стирала архив целиком. Лишнее уберёт обычная перезапись по месту
 void StorageManager::adopt_orphan_files() {
     adopt_more_ = false;
+    adopt_waiting_ = false;
     try {
         std::unordered_set<std::string> known;
         const bool has_camera = db_.tx([&](pqxx::work& w) {
@@ -284,11 +285,14 @@ void StorageManager::adopt_orphan_files() {
                 known.insert(row["file_path"].as<std::string>());
             return !w.exec("SELECT 1 FROM camera WHERE id=1").empty();
         });
-        if (!has_camera) return;  // мастер установки ещё не пройден
+        if (!has_camera) {  // мастер установки ещё не пройден
+            adopt_waiting_ = true;
+            return;
+        }
 
         // файл, который сейчас пишется, меняется каждые несколько секунд
         const auto cutoff = fs::file_time_type::clock::now() - kOrphanAge;
-        int adopted = 0, broken = 0;
+        std::vector<std::string> orphans;
         std::error_code ec;
         for (fs::recursive_directory_iterator it(recordings_path_, ec), end; !ec && it != end;
              it.increment(ec)) {
@@ -296,20 +300,27 @@ void StorageManager::adopt_orphan_files() {
             if (!it->is_regular_file(ec2) || ec2 || it->path().extension() != ".mp4") continue;
             if (it->last_write_time(ec2) >= cutoff || ec2) continue;
             const auto rel = fs::relative(it->path(), recordings_path_, ec2).generic_string();
-            if (ec2 || known.count(rel)) continue;
+            if (!ec2 && !known.count(rel)) orphans.push_back(rel);
+        }
+        // в имени дата: старые возвращаются первыми, и если места мало, удалятся тоже они
+        std::sort(orphans.begin(), orphans.end());
+
+        int adopted = 0, broken = 0;
+        for (const auto& rel : orphans) {
             if (!running_) return;
             if (adopted + broken >= kAdoptPerCycle) {
                 adopt_more_ = true;
                 break;
             }
 
+            const auto path = fs::path(recordings_path_) / rel;
             struct stat st {};
-            if (stat(it->path().c_str(), &st) != 0) continue;
+            if (stat(path.c_str(), &st) != 0) continue;
             media::VideoInfo info;
-            const int rc = media::probe_file(it->path().generic_string(), info, true);
+            const int rc = media::probe_file(path.generic_string(), info, true);
             if (rc == AVERROR_INVALIDDATA || rc == AVERROR_STREAM_NOT_FOUND || rc == AVERROR_EOF ||
                 (rc == 0 && info.duration <= 0)) {
-                fs::remove(it->path(), ec2);  // видео внутри нет
+                fs::remove(path, ec);  // видео внутри нет
                 spdlog::warn("archive: в файле нет видео, удаляем: {}", rel);
                 ++broken;
                 continue;
@@ -345,14 +356,20 @@ void StorageManager::run() {
         } catch (const std::exception& e) {
             spdlog::error("storage check failed: {}", e.what());
         }
-        for (int i = 0; i < kCheckIntervalSec * 10 && running_; ++i)
+        // файлы, о которых база не знает, возвращаем без пауз: пока это не сделано,
+        // очистка не видит настоящих старых видео
+        const int wait_sec = adopt_more_ ? 1 : kCheckIntervalSec;
+        for (int i = 0; i < wait_sec * 10 && running_; ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 }
 
 void StorageManager::check() {
-    const Stats s = collect();
     ++cycle_count_;
+    // До очистки: иначе после потери базы самыми старыми считались бы только что
+    // записанные видео, и на полном диске удалялись бы именно они
+    if (cycle_count_ % 10 == 1 || adopt_more_ || adopt_waiting_) adopt_orphan_files();
+    const Stats s = collect();
 
     // I1: протухшие сессии чистятся не только при новом логине
     try {
@@ -377,7 +394,6 @@ void StorageManager::check() {
     }
 
     enforce_limit(s);
-    if (cycle_count_ % 10 == 1 || adopt_more_) adopt_orphan_files();
     // пока архив разобран не весь, самая старая запись ещё неизвестна
     if (!adopt_more_) cleanup_old_events();
     cleanup_hls_sessions();
