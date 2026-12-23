@@ -185,6 +185,7 @@ bool SegmentWriter::open(AVFormatContext* in, int video_idx, int audio_idx, doub
         fs::remove(full, ec);
         return false;
     }
+    syncer_.follow(full);
     // шаг времени mp4 выбирает при записи заголовка
     smoother_ = DtsSmoother(av_rescale_q(1, {1, 1}, vs->time_base));
 
@@ -288,6 +289,7 @@ void SegmentWriter::close() {
         });
     av_write_trailer(out_);
     free_output();
+    syncer_.follow("");
 
     const auto full = fs::path(root_) / meta_.path;
     std::error_code ec;

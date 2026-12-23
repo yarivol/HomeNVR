@@ -13,6 +13,7 @@ extern "C" {
 
 #include "../db/database.hpp"
 #include "dts_smoother.hpp"
+#include "file_syncer.hpp"
 #include "audio_transcoder.hpp"
 
 class SegmentWriter {
@@ -54,6 +55,7 @@ private:
 
     db::Database& db_;
     std::string root_;
+    FileSyncer syncer_;
 
     AVFormatContext* in_ = nullptr;
     AVFormatContext* out_ = nullptr;
