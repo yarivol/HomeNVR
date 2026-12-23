@@ -364,6 +364,12 @@ check "сначала файлы возвращены в базу, потом о
 check "вернулись все файлы, и с датой из будущего тоже: $FILES" bash -c "docker logs --since $STARTED homenvr-backend 2>&1 | grep 'возвращено файлов' | grep -q ': $FILES$'"
 sql "UPDATE system_settings SET value='0.9' WHERE key='max_storage_usage'" >/dev/null
 
+echo "=== обновление: новый nginx.conf"
+cp nginx/nginx.conf nginx/new && echo "# новая версия" >> nginx/new && mv nginx/new nginx/nginx.conf # git тоже подменяет файл целиком
+dc up -d --build nginx >/dev/null 2>&1
+check "действует после docker compose up" docker exec homenvr-nginx grep -q 'новая версия' /etc/nginx/nginx.conf
+check "и сайт открывается" until_ok 30 code_is /health 200
+
 echo "=== остановка"
 docker stop -t 30 homenvr-backend >/dev/null
 check "все записи закрыты" sql_is "SELECT count(*) FROM recordings WHERE ended_at IS NULL" 0

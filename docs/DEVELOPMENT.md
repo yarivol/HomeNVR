@@ -30,6 +30,19 @@ curl http://localhost/api/system/status
 Откройте http://<ip-сервера> — при первом запуске показывается
 мастер настройки (setup wizard, ТЗ §73.5).
 
+## Обновление
+
+```bash
+cd ~/HomeNVR                        # папка проекта
+./scripts/backup.sh                 # база, настройки и ключ, видео не трогает
+git pull
+docker compose up -d --build        # запись прервётся на полминуты
+docker image prune -f               # убрать образы прошлой версии
+```
+
+Архив, пользователи и настройки сохраняются, база обновляется сама. Конфиг nginx лежит внутри образа:
+если правите `nginx/nginx.conf`, применяйте той же командой `docker compose up -d --build`.
+
 ## Архив на отдельном диске
 
 Так надёжнее: на системном диске место могут занять другие файлы, и тогда перезапись по кругу
@@ -75,7 +88,7 @@ docker compose logs -f backend      # логи backend
 docker compose ps                   # статус контейнеров
 docker compose down                 # остановить
 docker compose up -d --build backend  # пересобрать только backend
-docker compose restart nginx        # применить изменения nginx.conf
+docker compose up -d --build nginx  # применить изменения nginx.conf
 ```
 
 ## Troubleshooting (опыт первого развёртывания)
@@ -85,7 +98,7 @@ docker compose restart nginx        # применить изменения ngin
 | Пустая страница в браузере | CSP `script-src 'self'` блокирует inline-скрипты Next.js | `'unsafe-inline'` в script-src (уже исправлено) |
 | `/health` отдаёт 404 от frontend | nginx не имел маршрута /health | добавлен `location = /health` |
 | Internal compiler error при сборке | Мало RAM в VM при `-j$(nproc)` | сборка с `-j2` |
-| Изменения nginx.conf не действуют | Конфиг смонтирован в контейнер, но nginx его не перечитал | `docker compose restart nginx` |
+| Изменения nginx.conf не действуют | Конфиг лежит внутри образа | `docker compose up -d --build nginx` |
 | В Debian 13 нет пакета `docker-compose-v2` | В репозитории Debian он называется `docker-compose` (это v2) | `apt install docker-compose` |
 | **Весь backend завис (все потоки)** | Вложенный `db.tx()`: `MotionDetector::save_event` вызывал `min_event_sec()` внутри лямбды транзакции → самодедлок на `Database::mutex_` | исправлено; добавлена защита: вложенный `tx()` бросает исключение вместо зависания; диагностика: `gdb -p 1 -batch -ex 'thread apply all bt'` в контейнере |
 | VM не отвечает во время `docker compose build` | Компиляция C++ + работающие контейнеры съедают всю RAM → swap thrash | swap-файл/раздел; не собирать под нагрузкой; `-j2` |
@@ -192,6 +205,7 @@ docker compose restart nginx        # применить изменения ngin
 | «База данных: ОК» при упавшей базе | вкладка «Система» молча оставляла прежний ответ | показывается ошибка |
 | При перезапуске базы живой эфир на странице сменялся надписью «Камера недоступна» | адрес камеры лежит в базе, и без него камера считалась не настроенной | пока идёт запись, камера на связи, адрес не нужен |
 | В `docker logs` не найти важного | Crow писал по две строки на каждый запрос, а плеер спрашивает куски каждую секунду | уровень Warning |
+| После `git pull` nginx работал со старым `nginx.conf` | файл был подключён в контейнер поштучно, а git создаёт вместо него новый | конфиг копируется в образ (`nginx/Dockerfile`) |
 | Уязвимости в Next.js и postcss (`npm audit`) | старые версии | next 15.5.31, postcss 8.5.28 (через `overrides`, Next тянет свою старую копию) |
 
 ## Тесты

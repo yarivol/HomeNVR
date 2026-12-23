@@ -6,7 +6,7 @@
 
 | Контейнер | Образ/стек | Назначение |
 |---|---|---|
-| `nginx` | nginx:alpine | Единственная внешняя точка входа, reverse proxy, отдача файлов |
+| `nginx` | nginx:alpine с нашим конфигом | Единственная внешняя точка входа, reverse proxy, отдача файлов |
 | `frontend` | Next.js + TS + Tailwind | UI: setup wizard, login, live, архив, события, admin panel |
 | `backend` | C++20, CMake, Crow | Работа с камерой (ONVIF/RTSP), запись, motion detection, REST API, WebSocket, HLS, экспорт |
 | `postgres` | postgres:16 | Metadata: пользователи, камера, записи, события, экспорты, настройки |
