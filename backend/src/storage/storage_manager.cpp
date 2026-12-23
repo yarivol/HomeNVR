@@ -177,7 +177,7 @@ void StorageManager::enforce_limit(const Stats& s) {
         auto oldest = db_.tx([&](pqxx::work& w) -> std::optional<std::pair<long long, std::string>> {
             const auto r = w.exec_params(
                 "SELECT id, file_path FROM recordings "
-                "WHERE ended_at IS NOT NULL AND id > $2 ORDER BY started_at, id LIMIT 1 OFFSET $1",
+                "WHERE camera_id=1 AND ended_at IS NOT NULL AND id > $2 ORDER BY started_at, id LIMIT 1 OFFSET $1",
                 errors, missing_up_to_id_.load());
             if (r.empty()) return std::nullopt;
             return std::make_pair(r[0]["id"].as<long long>(),
@@ -220,7 +220,7 @@ void StorageManager::cleanup_old_events() {
         const auto thumbs = db_.tx([](pqxx::work& w) {
             const auto r = w.exec(
                 "DELETE FROM motion_events "
-                "WHERE COALESCE(ended_at, started_at) < (SELECT MIN(started_at) FROM recordings) "
+                "WHERE COALESCE(ended_at, started_at) < (SELECT MIN(started_at) FROM recordings WHERE camera_id=1) "
                 "RETURNING thumbnail_path");
             std::vector<std::string> out;
             for (const auto& row : r)

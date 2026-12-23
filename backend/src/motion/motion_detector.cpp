@@ -140,7 +140,7 @@ bool MotionDetector::save_event(const Event& e) {
                 "INSERT INTO motion_events (camera_id, recording_id, started_at, ended_at, "
                 "duration, motion_score, thumbnail_path) "
                 "VALUES (1, "
-                "  (SELECT id FROM recordings WHERE started_at <= to_timestamp($3) + interval '2 seconds' "
+                "  (SELECT id FROM recordings WHERE camera_id=1 AND started_at <= to_timestamp($3) + interval '2 seconds' "
                 "     AND COALESCE(ended_at, now()) > to_timestamp($3) ORDER BY started_at DESC LIMIT 1), "
                 "  to_timestamp($3), to_timestamp($3) + make_interval(secs => $2), "
                 "  make_interval(secs => $2), $1, NULLIF($4, ''))",
@@ -196,7 +196,7 @@ void MotionDetector::run() {
         if (ok) continue;
         const bool brief = std::chrono::steady_clock::now() - started < kBriefSession;
         sub_fails = brief && camera_alive_ && camera_alive_() ? sub_fails + 1 : 0;
-        interruptible_sleep(kReconnectSec);
+        interruptible_sleep(brief ? kReconnectSec : 1);
     }
 }
 
@@ -204,7 +204,7 @@ bool MotionDetector::detection_session(const std::string& url) {
     AVFormatContext* in = avformat_alloc_context();
     AVDictionary* opts = nullptr;
     av_dict_set(&opts, "rtsp_transport", "tcp", 0);
-    av_dict_set(&opts, "timeout", "20000000", 0);
+    av_dict_set(&opts, "timeout", "10000000", 0);
 
     avx::Interrupt irq(&running_, &reload_requested_);
     in->interrupt_callback = {&avx::Interrupt::check, &irq};

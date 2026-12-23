@@ -5,8 +5,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <vector>
 
 #include "../camera/rtsp_probe.hpp"
@@ -18,8 +22,20 @@ namespace fs = std::filesystem;
 namespace {
 // столько раз подряд не открылся суб-поток при живом основном — показываем основной
 constexpr int kSubTries = 2;
-// плейлист не меняется столько времени — ffmpeg жив, но кадров нет
-constexpr auto kStaleLimit = std::chrono::seconds(60);
+// Плейлист не меняется столько времени — ffmpeg жив, но кадров нет. Новый кусок
+// появляется раз в опорный кадр, поэтому у камер с H.264+ ждать приходится дольше
+constexpr double kStaleMinSec = 25, kStaleMaxSec = 60;
+// таких кусков не бывает: камера перевела часы
+constexpr double kMaxSegmentSec = 120;
+
+// Самый длинный кусок в плейлисте, с
+double longest_segment(const fs::path& playlist) {
+    std::ifstream in(playlist);
+    double longest = 0;
+    for (std::string line; std::getline(in, line);)
+        if (line.rfind("#EXTINF:", 0) == 0) longest = std::max(longest, std::atof(line.c_str() + 8));
+    return longest;
+}
 }  // namespace
 
 LiveStream::LiveStream(std::string live_path) : live_path_(std::move(live_path)) {}
@@ -88,13 +104,13 @@ double LiveStream::run_ffmpeg(const std::string& url, bool with_audio, bool hevc
     // H.265 Safari играет только в fMP4 и с меткой hvc1
     if (hevc)
         for (const char* a : {"-tag:v", "hvc1", "-hls_segment_type", "fmp4"}) args.emplace_back(a);
-    // epoch: после перезапуска номера сегментов продолжают расти — иначе плеер
-    // видит «прошлое» и замирает; omit_endlist: поток не считается законченным
+    // Номера сегментов растут и после перезапуска, и после перевода часов назад — иначе
+    // плеер видит «прошлое» и замирает; omit_endlist: поток не считается законченным
+    const long long number = std::max(next_number_, static_cast<long long>(std::time(nullptr)));
     for (const char* a : {"-f", "hls", "-hls_time", "2", "-hls_list_size", "6",
-                          "-hls_start_number_source", "epoch", "-hls_flags",
-                          "delete_segments+program_date_time+omit_endlist+temp_file"})
+                          "-hls_flags", "delete_segments+program_date_time+omit_endlist+temp_file"})
         args.emplace_back(a);
-    args.push_back(live_path_ + "/index.m3u8");
+    args.insert(args.end(), {"-start_number", std::to_string(number), live_path_ + "/index.m3u8"});
 
     const auto started = std::chrono::steady_clock::now();
     const pid_t pid = proc::spawn(args, fds[1]);
@@ -111,6 +127,7 @@ double LiveStream::run_ffmpeg(const std::string& url, bool with_audio, bool hevc
     const auto playlist = fs::path(live_path_) / "index.m3u8";
     fs::file_time_type seen{};
     auto changed = started;
+    double stale_sec = kStaleMaxSec;  // первого кадра можно ждать долго
     while (running_ && !reload_requested_) {
         int status = 0;
         const pid_t r = waitpid(pid, &status, WNOHANG);
@@ -125,7 +142,14 @@ double LiveStream::run_ffmpeg(const std::string& url, bool with_audio, bool hevc
         if (!ec && written != seen) {
             seen = written;
             changed = now;
-        } else if (now - changed > kStaleLimit) {
+            const double longest = longest_segment(playlist);
+            if (longest > kMaxSegmentSec) {
+                fs::remove(playlist, ec);  // плеер, поверив ему, часами не спросит следующий
+                spdlog::warn("live: скачок времени камеры, переподключаемся");
+                break;
+            }
+            stale_sec = std::clamp(3 * longest, kStaleMinSec, kStaleMaxSec);
+        } else if (now - changed > std::chrono::duration<double>(stale_sec)) {
             spdlog::warn("live: видео не поступает, переподключаемся");
             break;
         }
@@ -133,7 +157,9 @@ double LiveStream::run_ffmpeg(const std::string& url, bool with_audio, bool hevc
     }
     if (!exited) proc::terminate(pid);
     close(fds[0]);
-    return std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    const double alive_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    next_number_ = number + static_cast<long long>(alive_sec) + 1;  // кусок не короче секунды
+    return alive_sec;
 }
 
 bool LiveStream::pick_source(std::string& url, std::string& codec) {
@@ -187,7 +213,7 @@ void LiveStream::run() {
         // камера жива, а ffmpeg упал сразу — скорее всего не переварил звук:
         // пробуем без него. Если камера просто недоступна — звук не отключаем.
         if (alive_sec < 10 && camera_alive_ && camera_alive_()) with_audio = !with_audio;
-        spdlog::warn("live hls exited, restarting in 5s");
-        interruptible_sleep(5);
+        spdlog::warn("live hls exited, restarting");
+        interruptible_sleep(alive_sec > 60 ? 1 : 5);  // после долгой работы обрыв случайный
     }
 }

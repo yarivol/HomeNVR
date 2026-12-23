@@ -52,6 +52,7 @@ private:
     UrlProvider url_provider_, main_url_provider_;
     std::string unplayable_codec_;
     int sub_fails_ = 0;  // только поток run()
+    long long next_number_ = 0;  // номер первого куска при следующем запуске
     std::function<bool()> camera_alive_;
 
     std::atomic<bool> running_{false};

@@ -5,6 +5,7 @@ import Hls from "hls.js";
 import { useEffect, useRef, useState } from "react";
 
 const RETRY_MS = 3000;
+const STUCK_MS = 30_000; // больше паузы между кусками у камер с H.264+
 const CODEC_ERROR =
   "Браузер не умеет показывать этот формат видео. Скорее всего, камера пишет в H.265: " +
   "переключите её на H.264 или откройте страницу в Safari или Edge.";
@@ -39,6 +40,20 @@ export default function HlsPlayer({ src, live = false, controls = true, rate = 1
       retry = setTimeout(fn, RETRY_MS);
     };
     const play = () => video.play().catch(() => {});
+    // Эфир обязан идти сам: если картинка встала без ошибки, начинаем заново
+    const watch = (restart: () => void) => {
+      let last = -1;
+      let since = Date.now();
+      return setInterval(() => {
+        if (video.paused || video.currentTime !== last) {
+          last = video.currentTime;
+          since = Date.now();
+        } else if (Date.now() - since > STUCK_MS) {
+          since = Date.now();
+          restart();
+        }
+      }, 1000);
+    };
 
     // Приоритет — hls.js: некоторые Chromium отвечают "maybe" на
     // canPlayType(mpegurl), но нативно HLS не играют. Нативный — только fallback.
@@ -83,7 +98,9 @@ export default function HlsPlayer({ src, live = false, controls = true, rate = 1
           setError("Запись больше недоступна, выберите время заново");
         else later(() => hls.startLoad());
       });
+      const watchdog = live ? watch(() => hls.loadSource(src)) : undefined;
       return () => {
+        clearInterval(watchdog);
         clearTimeout(retry);
         hls.destroy();
       };
@@ -104,7 +121,9 @@ export default function HlsPlayer({ src, live = false, controls = true, rate = 1
       };
       video.addEventListener("error", onError);
       load();
+      const watchdog = live ? watch(load) : undefined;
       return () => {
+        clearInterval(watchdog);
         clearTimeout(retry);
         video.removeEventListener("loadedmetadata", toStart);
         video.removeEventListener("error", onError);

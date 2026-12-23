@@ -15,6 +15,8 @@ extern "C" {
 
 namespace {
 constexpr int kReconnectSec = 10;
+// поток шёл дольше этого — обрыв случайный, переподключаемся сразу
+constexpr auto kStableSession = std::chrono::seconds(60);
 // таймауты RTSP-операций: подключение/установление и чтение кадра
 constexpr int kOpenTimeoutSec = 20;
 constexpr int kReadTimeoutSec = 30;
@@ -41,7 +43,7 @@ struct Input {
 
         AVDictionary* opts = nullptr;
         av_dict_set(&opts, "rtsp_transport", "tcp", 0);
-        av_dict_set(&opts, "timeout", "20000000", 0);  // 20 c в мкс
+        av_dict_set(&opts, "timeout", "10000000", 0);  // камера молчит 10 с (в мкс) — соединение мёртвое
         av_dict_set(&opts, "max_delay", "500000", 0);
         irq.arm_seconds(kOpenTimeoutSec);
         const int rc = avformat_open_input(&ctx, url.c_str(), nullptr, &opts);
@@ -232,6 +234,7 @@ void SegmentRecorder::run() {
         }
 
         bool ok = false;
+        const auto started = std::chrono::steady_clock::now();
         try {
             ok = record_session(url, recording_mode() == "motion");
         } catch (const std::exception& e) {
@@ -247,7 +250,8 @@ void SegmentRecorder::run() {
         if (!ok && running_ && !reload_requested_) {
             state_ = kError;
             emit("recording.error");
-            interruptible_sleep(kReconnectSec);
+            const bool stable = std::chrono::steady_clock::now() - started > kStableSession;
+            interruptible_sleep(stable ? 1 : kReconnectSec);
         }
     }
     state_ = kStopped;
@@ -299,6 +303,10 @@ bool SegmentRecorder::record_session(const std::string& url, bool by_motion) {
                 prebuf.clear();
             }
             last_video_sec = sec;
+        } else if (last_video_sec >= 0 && std::abs(sec - last_video_sec) > kMaxJumpSec) {
+            // Камера перевела часы, и звук узнал об этом раньше видео. Разрыв в часы внутри
+            // файла роняет весь процесс: в mp4-мультиплексоре ffmpeg на это стоит assert
+            continue;
         }
 
         // Начатый файл дописываем до опорного кадра: с него же начнётся буфер. Закрой мы файл
