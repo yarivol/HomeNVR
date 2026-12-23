@@ -32,8 +32,19 @@ double unix_now() {
     return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
+// Имя может быть занято видео с диска, который сейчас не подключён: файла не видно, а строка есть
+bool known_in_db(db::Database& db, const std::string& path) {
+    try {
+        return db.tx([&](pqxx::work& w) {
+            return !w.exec_params("SELECT 1 FROM recordings WHERE file_path=$1", path).empty();
+        });
+    } catch (const std::exception&) {
+        return false;  // база лежит, а писать всё равно надо
+    }
+}
+
 // Путь сегмента (ТЗ §19): camera/YYYY/MM/DD/HH/HHMM.mp4
-std::string make_segment_path(const std::string& root) {
+std::string make_segment_path(db::Database& db, const std::string& root) {
     const std::time_t now = std::time(nullptr);
     std::tm t{};
     localtime_r(&now, &t);
@@ -50,8 +61,8 @@ std::string make_segment_path(const std::string& root) {
             std::snprintf(name, sizeof(name), "%02d%02d.mp4", t.tm_hour, t.tm_min);
         else
             std::snprintf(name, sizeof(name), "%02d%02d_%d.mp4", t.tm_hour, t.tm_min, suffix);
-        const auto rel = fs::path(dir) / name;
-        if (!fs::exists(fs::path(root) / rel, ec)) return rel.generic_string();
+        const auto rel = (fs::path(dir) / name).generic_string();
+        if (!fs::exists(fs::path(root) / rel, ec) && !known_in_db(db, rel)) return rel;
     }
 }
 
@@ -96,7 +107,7 @@ bool SegmentWriter::open(AVFormatContext* in, int video_idx, int audio_idx, doub
     write_errors_ = 0;
 
     meta_ = Meta{};
-    meta_.path = make_segment_path(root_);
+    meta_.path = make_segment_path(db_, root_);
     const std::string full = (fs::path(root_) / meta_.path).generic_string();
 
     if (avformat_alloc_output_context2(&out_, nullptr, "mp4", full.c_str()) < 0 || !out_) {
@@ -146,6 +157,9 @@ bool SegmentWriter::open(AVFormatContext* in, int video_idx, int audio_idx, doub
     // delay_moov: заголовок пишется вместе с первым фрагментом — только так
     // сохраняется сдвиг звука относительно видео
     av_opt_set(out_->priv_data, "movflags", "+frag_keyframe+empty_moov+default_base_moof+delay_moov", 0);
+    // У «умных» кодеков (H.264+, H.265+) опорный кадр бывает раз в 10-20 с. Ждать его
+    // нельзя: столько же видео терялось бы при отключении питания
+    av_opt_set_int(out_->priv_data, "frag_duration", 2'000'000, 0);
 
     // без этого готовые фрагменты лежат в буфере ffmpeg (256 КБ — десятки секунд
     // спокойной картинки) и пропадают при отключении питания

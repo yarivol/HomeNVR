@@ -30,6 +30,7 @@ interface Part {
 interface Session {
   url: string;
   parts: Part[];
+  start: number; // откуда просили; само видео начинается с опорного кадра, чуть раньше
   end: number;
 }
 
@@ -127,7 +128,7 @@ export default function ArchivePage() {
         method: "POST",
         body: JSON.stringify({ start: new Date(start).toISOString(), end: new Date(end).toISOString() }),
       });
-      if (request === requestRef.current) setSession({ ...res, end: res.next ?? end });
+      if (request === requestRef.current) setSession({ ...res, start, end: res.next ?? end });
     } catch (err) {
       if (request === requestRef.current) setMessage(err instanceof Error ? err.message : "Ошибка");
     } finally {
@@ -280,6 +281,7 @@ export default function ArchivePage() {
         <HlsPlayer
           src={session.url}
           rate={rate}
+          startAt={Math.max(0, (session.start - session.parts[0].at) / 1000)}
           videoRef={videoRef}
           onTime={onTime}
           onEnded={() => playNext(session.end)}

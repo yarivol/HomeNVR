@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Сквозной тест: поднимает настоящую систему (docker compose) с тестовой камерой
-# и проходит путь пользователя, а потом аварии. Около 15 минут без учёта сборки.
+# и проходит путь пользователя, а потом аварии. Около 18 минут без учёта сборки.
 #
 # Запускать на чистой копии репозитория, где нет data/ и работающего HomeNVR:
 #   git clone … /tmp/nvr && cd /tmp/nvr && bash tests/e2e/run.sh
@@ -236,19 +236,57 @@ check "в тишине ждёт" until_ok 60 status_is recording armed
 check "на движение включается" until_ok 60 status_is recording running
 check "и выключается" until_ok 60 status_is recording armed
 
+echo "=== камера с H.264+: опорный кадр раз в 20 секунд"
+T0=$(date -u +%FT%TZ)
+api -X PATCH $BASE/api/admin/settings -d '{"motion_cooldown_sec":2}' >/dev/null
+api -X PATCH $BASE/api/camera -d '{"rtsp_url":"rtsp://camera:8554/smart","rtsp_sub_url":""}' >/dev/null
+SMART="recordings WHERE started_at > '$T0' AND height = 720"
+check "запись по движению идёт" until_ok 90 sql_ge "SELECT count(*) FROM $SMART" 1
+sleep 70
+check "движение между опорными кадрами не теряется" sql_is "SELECT count(*) FROM (SELECT started_at - lag(ended_at) OVER (ORDER BY id) AS gap FROM $SMART) x WHERE gap > interval '1 s'" 0
+api -X PATCH $BASE/api/admin/settings -d '{"recording_mode":"continuous","motion_cooldown_sec":5}' >/dev/null
+T0=$(date -u +%FT%TZ)
+SMART="recordings WHERE started_at > '$T0' AND height = 720"
+until_ok 120 sql_ge "SELECT coalesce(max(extract(epoch FROM now() - started_at)), 0)::int FROM $SMART" 34
+AT="SELECT to_char((started_at + interval '%s s') AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') FROM $SMART ORDER BY id LIMIT 1"
+R=$(api -X POST $BASE/api/archive/session -d "{\"start\":\"$(sql "${AT/\%s/13}")\",\"end\":\"$(sql "${AT/\%s/18}")\"}")
+URL=$(sed 's/.*"url":"\([^"]*\)".*/\1/' <<<"$R")
+until_ok 30 body_has "$URL" ENDLIST
+SAID=$(grep -o '"duration":[0-9.]*' <<<"$R" | awk -F: '{ printf "%.1f", $2 }')
+SHOWN=$(api "$BASE$URL" | sed -n 's/^#EXTINF:\([0-9.]*\).*/\1/p' | awk '{ s += $1 } END { print s }')
+check "время в архиве верное: обещано $SAID с, в видео $SHOWN с" awk "BEGIN { d = $SAID - $SHOWN; exit !($SHOWN > 10 && d < 1 && d > -1) }"
+# питание пропало посреди группы кадров
+until_ok 40 sql_is "SELECT count(*) FROM $SMART AND ended_at IS NULL AND extract(epoch FROM now() - started_at)::int % 20 BETWEEN 12 AND 16" 1
+ID=$(sql "SELECT max(id) FROM $SMART")
+KILLED=$(date -u +%FT%TZ)
+docker kill homenvr-backend >/dev/null
+docker start homenvr-backend >/dev/null
+until_ok 60 sql_is "SELECT count(*) FROM recordings WHERE id = $ID AND ended_at IS NOT NULL" 1
+check "при отключении питания теряется не больше 4 секунд" sql_is "SELECT count(*) FROM recordings WHERE id = $ID AND ended_at > '$KILLED'::timestamptz - interval '4 s'" 1
+login
+api -X POST $BASE/api/camera/autodetect -d '{}' >/dev/null
+api -X PATCH $BASE/api/admin/settings -d '{"recording_mode":"motion"}' >/dev/null
+check "обычная камера снова на месте" until_ok 60 status_is camera connected
+
 echo "=== после перезагрузки не подключился диск с архивом"
 on_disk() { docker run --rm -v "$PWD/data:/d" alpine sh -c "$1"; }
 docker stop -t 30 homenvr-backend >/dev/null
-ARCHIVED=$(segments)
 on_disk 'mv /d/recordings/camera /d/away'
+# сервер перезагрузился быстрее, чем за минуту: имена новых файлов совпали бы с прежними
+sql "INSERT INTO recordings (camera_id, started_at, ended_at, duration, file_path, file_size, codec)
+     SELECT 1, now() - interval '50 min', now() - interval '49 min', interval '1 min',
+            to_char(now() AT TIME ZONE 'UTC' + n * interval '1 min', '\"camera/\"YYYY/MM/DD/HH24/HH24MI\".mp4\"'), 1, 'h264'
+     FROM generate_series(0, 2) n" >/dev/null
+ARCHIVED=$(segments)
 sql "UPDATE system_settings SET value='0.01' WHERE key='max_storage_usage'" >/dev/null
 STARTED=$(date -u +%FT%TZ)
 docker start homenvr-backend >/dev/null
 check "интерфейс предупреждает" until_ok 60 body_has /api/storage '"archive_missing":true'
 check "место кончилось и там" until_ok 60 bash -c "docker logs --since $STARTED homenvr-backend 2>&1 | grep -q 'storage limit reached'"
+check "новое видео пишется" until_ok 60 sql_ge "SELECT count(*) FROM recordings WHERE started_at >= '$STARTED'" 1
 sleep 5
 check "записи прежнего архива целы" sql_ge "SELECT count(*) FROM recordings WHERE started_at < '$STARTED'" "$ARCHIVED"
-sql "UPDATE system_settings SET value='0.9' WHERE key='max_storage_usage'" >/dev/null
+sql "UPDATE system_settings SET value='0.9' WHERE key='max_storage_usage'; DELETE FROM recordings WHERE file_size = 1" >/dev/null
 docker stop -t 30 homenvr-backend >/dev/null
 on_disk 'mkdir -p /d/recordings/camera && cp -a /d/away/. /d/recordings/camera/ && rm -rf /d/away'
 docker start homenvr-backend >/dev/null

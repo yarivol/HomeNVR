@@ -79,6 +79,26 @@ int probe_file(const std::string& path, VideoInfo& info, bool with_duration) {
     return rc;
 }
 
+double keyframe_before(const std::string& path, double sec) {
+    AVFormatContext* ctx = nullptr;
+    if (avformat_open_input(&ctx, path.c_str(), nullptr, nullptr) < 0) return sec;
+    double key = sec;
+    const int v = av_find_best_stream(ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    const auto ts = static_cast<std::int64_t>(sec * AV_TIME_BASE);
+    AVPacket* pkt = av_packet_alloc();
+    // так же перематывает и сам ffmpeg при склейке кусков (inpoint)
+    if (pkt && v >= 0 && avformat_seek_file(ctx, -1, INT64_MIN, ts, ts, 0) >= 0)
+        while (av_read_frame(ctx, pkt) >= 0) {
+            const bool found = pkt->stream_index == v && pkt->pts != AV_NOPTS_VALUE;
+            if (found) key = std::clamp(static_cast<double>(pkt->pts) * av_q2d(ctx->streams[v]->time_base), 0.0, sec);
+            av_packet_unref(pkt);
+            if (found) break;
+        }
+    av_packet_free(&pkt);
+    avformat_close_input(&ctx);
+    return key;
+}
+
 double ArchiveRange::duration() const {
     double d = 0;
     for (const auto& p : parts) d += p.out - p.in;
@@ -142,6 +162,14 @@ ArchiveRange find_range(db::Database& db, const std::string& recordings_path,
         const double share = p.total > 0 ? std::min(1.0, (p.out - p.in) / p.total) : 1.0;
         p.size = static_cast<long long>(static_cast<double>(size) * share);
         range.parts.push_back(std::move(p));
+    }
+    // Видео начнётся с опорного кадра, а он бывает и на 20 с раньше запрошенного:
+    // указываем настоящее начало, иначе время на экране врало бы на столько же
+    if (!range.parts.empty() && range.parts.front().in > 0) {
+        auto& p = range.parts.front();
+        const double key = keyframe_before(p.path, p.in);
+        p.wall_start -= p.in - key;
+        p.in = key;
     }
     return range;
 }

@@ -53,4 +53,8 @@ struct VideoInfo {
 // пишутся фрагментами. 0 в ответе значит, что в файле нет ни одного кадра
 int probe_file(const std::string& path, VideoInfo& info, bool with_duration = false);
 
+// Время опорного кадра, с которого начнётся показ, если просить видео с момента sec:
+// без перекодирования начать с другого места нельзя
+double keyframe_before(const std::string& path, double sec);
+
 }  // namespace media

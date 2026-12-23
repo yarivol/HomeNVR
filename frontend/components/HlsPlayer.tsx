@@ -14,12 +14,13 @@ interface Props {
   live?: boolean;
   controls?: boolean;
   rate?: number;
+  startAt?: number; // с какой секунды начать
   videoRef?: React.RefObject<HTMLVideoElement | null>;
   onTime?: (sec: number) => void;
   onEnded?: () => void;
 }
 
-export default function HlsPlayer({ src, live = false, controls = true, rate = 1, videoRef, onTime, onEnded }: Props) {
+export default function HlsPlayer({ src, live = false, controls = true, rate = 1, startAt = 0, videoRef, onTime, onEnded }: Props) {
   const ownRef = useRef<HTMLVideoElement>(null);
   const ref = videoRef ?? ownRef;
   const [ready, setReady] = useState(false);
@@ -42,7 +43,12 @@ export default function HlsPlayer({ src, live = false, controls = true, rate = 1
     // Приоритет — hls.js: некоторые Chromium отвечают "maybe" на
     // canPlayType(mpegurl), но нативно HLS не играют. Нативный — только fallback.
     if (Hls.isSupported()) {
-      const hls = new Hls(live ? { liveSyncDurationCount: 3, maxLiveSyncPlaybackRate: 1.5 } : {});
+      const hls = new Hls(live ? { liveSyncDurationCount: 3, maxLiveSyncPlaybackRate: 1.5 } : { startPosition: startAt });
+      // Кусок эфира не короче паузы между опорными кадрами. У камер с H.264+ это 20 с, и
+      // запас в три куска означал бы минуту отставания
+      hls.on(Hls.Events.MANIFEST_LOADED, (_e, data) => {
+        if (live && (data.levels[0]?.details?.targetduration ?? 0) > 6) hls.config.liveSyncDurationCount = 1;
+      });
       let mediaErrors = 0;
       hls.loadSource(src);
       hls.attachMedia(video);
@@ -88,6 +94,10 @@ export default function HlsPlayer({ src, live = false, controls = true, rate = 1
         video.src = src;
         play();
       };
+      const toStart = () => {
+        if (startAt > 0) video.currentTime = startAt;
+      };
+      video.addEventListener("loadedmetadata", toStart);
       const onError = () => {
         if (live) later(load);
         else setError("Не удалось воспроизвести видео");
@@ -96,13 +106,14 @@ export default function HlsPlayer({ src, live = false, controls = true, rate = 1
       load();
       return () => {
         clearTimeout(retry);
+        video.removeEventListener("loadedmetadata", toStart);
         video.removeEventListener("error", onError);
         video.removeAttribute("src");
         video.load();
       };
     }
     setError("Браузер не поддерживает потоковое видео");
-  }, [src, live, ref]);
+  }, [src, live, startAt, ref]);
 
   // скорость сбрасывается при смене источника — выставляем и по умолчанию
   useEffect(() => {

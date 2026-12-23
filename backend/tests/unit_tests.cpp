@@ -262,6 +262,16 @@ void test_probe_file() {
     CHECK(probe("stub.mp4") <= 0);
     CHECK(probe("empty.mp4") <= 0);
 
+    // опорный кадр раз в 2 с, а фрагменты короче, как у камер с H.264+
+    CHECK(sh("ffmpeg -v error -i ok.mp4 -c copy -movflags +frag_keyframe+empty_moov+default_base_moof+delay_moov "
+             "-frag_duration 500000 short.mp4"));
+    for (const char* name : {"/ok.mp4", "/short.mp4"}) {
+        CHECK(std::abs(media::keyframe_before(dir + name, 5.3) - 4) < 0.15);
+        CHECK(std::abs(media::keyframe_before(dir + name, 6.2) - 6) < 0.15);
+        CHECK(media::keyframe_before(dir + name, 0.5) < 0.15);
+    }
+    CHECK(media::keyframe_before(dir + "/empty.mp4", 3) == 3);  // нечитаемый файл: как просили
+
     media::VideoInfo info;
     CHECK(media::probe_file(dir + "/ok.mp4", info) == 0 && info.format == "h264 320x180 aac 44100/1");
     std::system(("rm -rf " + dir).c_str());

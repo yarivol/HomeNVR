@@ -301,7 +301,10 @@ bool SegmentRecorder::record_session(const std::string& url, bool by_motion) {
             last_video_sec = sec;
         }
 
-        if (by_motion && !motion_now(cooldown_sec)) {
+        // Начатый файл дописываем до опорного кадра: с него же начнётся буфер. Закрой мы файл
+        // раньше, до этого кадра (у H.264+ до 20 с) новое движение было бы не с чего писать
+        const bool finish_gop = writer_.is_open() && !key;
+        if (by_motion && !finish_gop && !motion_now(cooldown_sec)) {
             if (writer_.is_open()) {
                 writer_.close();
                 state_ = kArmed;
