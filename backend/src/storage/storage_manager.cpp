@@ -60,8 +60,27 @@ void StorageManager::start() {
     if (running_.exchange(true)) return;
     std::error_code ec;
     fs::create_directories(recordings_path_, ec);
+    detect_missing_archive();  // до первой новой записи
     thread_ = std::thread([this] { run(); });
     spdlog::info("storage manager started");
+}
+
+void StorageManager::detect_missing_archive() {
+    try {
+        const auto last_id = db_.tx([](pqxx::work& w) {
+            return w.exec("SELECT COALESCE(MAX(id), 0) FROM recordings WHERE ended_at IS NOT NULL")[0][0]
+                .as<long long>();
+        });
+        if (last_id == 0) return;
+        std::error_code ec;
+        for (fs::recursive_directory_iterator it(recordings_path_, ec), end; !ec && it != end;
+             it.increment(ec))
+            if (it->path().extension() == ".mp4") return;
+        missing_up_to_id_ = last_id;
+        spdlog::error("archive: на диске нет ни одного прежнего видео, проверьте, подключён ли диск с архивом");
+    } catch (const std::exception& e) {
+        spdlog::error("archive check failed: {}", e.what());
+    }
 }
 
 void StorageManager::stop() {
@@ -83,6 +102,7 @@ double StorageManager::setting_double(const char* key, double fallback) {
 
 StorageManager::Stats StorageManager::collect() {
     Stats s;
+    s.archive_missing = missing_up_to_id_ != 0;
     struct statvfs vfs {};
     if (statvfs(recordings_path_.c_str(), &vfs) != 0) return s;
 
@@ -147,11 +167,13 @@ void StorageManager::enforce_limit(const Stats& s) {
     double usage = s.usage_percent;
     const double cleanup_target = threshold - kCleanupHysteresis;
     while (running_ && usage > cleanup_target && deleted < 1000 && errors < kMaxDeleteErrors) {
-        // самый старый закрытый сегмент (текущий не трогаем: ended_at IS NOT NULL)
+        // самый старый закрытый сегмент (текущий не трогаем: ended_at IS NOT NULL).
+        // Записи с неподключённого диска места здесь не занимают, а диск ещё вернётся
         auto oldest = db_.tx([&](pqxx::work& w) -> std::optional<std::pair<long long, std::string>> {
             const auto r = w.exec_params(
                 "SELECT id, file_path FROM recordings "
-                "WHERE ended_at IS NOT NULL ORDER BY started_at, id LIMIT 1 OFFSET $1", errors);
+                "WHERE ended_at IS NOT NULL AND id > $2 ORDER BY started_at, id LIMIT 1 OFFSET $1",
+                errors, missing_up_to_id_.load());
             if (r.empty()) return std::nullopt;
             return std::make_pair(r[0]["id"].as<long long>(),
                                   r[0]["file_path"].as<std::string>());

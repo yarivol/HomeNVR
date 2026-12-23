@@ -222,6 +222,25 @@ check "в тишине ждёт" until_ok 60 status_is recording armed
 check "на движение включается" until_ok 60 status_is recording running
 check "и выключается" until_ok 60 status_is recording armed
 
+echo "=== после перезагрузки не подключился диск с архивом"
+on_disk() { docker run --rm -v "$PWD/data:/d" alpine sh -c "$1"; }
+docker stop -t 30 homenvr-backend >/dev/null
+ARCHIVED=$(segments)
+on_disk 'mv /d/recordings/camera /d/away'
+sql "UPDATE system_settings SET value='0.01' WHERE key='max_storage_usage'" >/dev/null
+STARTED=$(date -u +%FT%TZ)
+docker start homenvr-backend >/dev/null
+check "интерфейс предупреждает" until_ok 60 body_has /api/storage '"archive_missing":true'
+check "место кончилось и там" until_ok 60 bash -c "docker logs --since $STARTED homenvr-backend 2>&1 | grep -q 'storage limit reached'"
+sleep 5
+check "записи прежнего архива целы" sql_ge "SELECT count(*) FROM recordings WHERE started_at < '$STARTED'" "$ARCHIVED"
+sql "UPDATE system_settings SET value='0.9' WHERE key='max_storage_usage'" >/dev/null
+docker stop -t 30 homenvr-backend >/dev/null
+on_disk 'mkdir -p /d/recordings/camera && cp -a /d/away/. /d/recordings/camera/ && rm -rf /d/away'
+docker start homenvr-backend >/dev/null
+check "диск вернулся: предупреждения нет" until_ok 60 body_has /api/storage '"archive_missing":false'
+check "и прежнее видео открывается" back ffmpeg -v error -i "/data/recordings/$FRESH" -f null -
+
 echo "=== на диске кончилось место"
 OLD=$(date -u +%FT%TZ)
 # каталог вместо файла: удалить его нельзя, как и файл на диске, ушедшем в «только чтение»

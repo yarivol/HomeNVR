@@ -476,6 +476,7 @@ interface StorageStats {
   archive_bytes: number;
   non_archive_bytes: number;
   usage_percent: number;
+  archive_missing: boolean;
   oldest_recording?: string;
   newest_recording?: string;
 }
@@ -508,6 +509,13 @@ function StorageForm({ s, stats }: { s: Settings; stats: StorageStats }) {
 
   return (
     <div className={card}>
+      {stats.archive_missing && (
+        <p role="alert" className="text-sm text-red-600">
+          Прежних видео на диске нет. Проверьте, подключён ли диск с архивом, и перезапустите систему. Новые
+          видео пока сохраняются на другой диск. Если архив переехал на новый пустой диск, ничего делать не
+          нужно: сообщение пропадёт после следующего перезапуска.
+        </p>
+      )}
       <Row label="Занято на диске" value={`${stats.usage_percent}%`} />
       <Row label="Всего" value={gb(stats.total_bytes)} />
       <Row label="Свободно" value={gb(stats.free_bytes)} />

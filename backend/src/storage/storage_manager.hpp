@@ -21,6 +21,7 @@ public:
         double usage_percent = 0;
         std::string oldest_recording;      // ISO-дата или пусто
         std::string newest_recording;
+        bool archive_missing = false;      // прежних файлов нет: диск не подключён
     };
 
     StorageManager(db::Database& db, std::string recordings_path, std::string thumbnails_path,
@@ -38,6 +39,9 @@ private:
     Stats collect();
     double setting_double(const char* key, double fallback);
     void enforce_limit(const Stats& s);
+    // в базе записи есть, а на диске ни одного файла: после перезагрузки не
+    // подключился диск с архивом, и пишем мы в пустую папку на системном
+    void detect_missing_archive();
     // удаляет события движения старше самого старого сегмента + их thumbnails
     // (иначе motion_events и JPEG-файлы копятся бесконечно)
     void cleanup_old_events();
@@ -54,6 +58,8 @@ private:
     std::string thumbnails_path_;
     std::string hls_path_;
     int cycle_count_ = 0;
+    // последняя запись с неподключённого диска, 0 — архив на месте
+    std::atomic<long long> missing_up_to_id_{0};
     bool adopt_more_ = false;  // за цикл разобраны не все файлы
 
     EventFn event_fn_;

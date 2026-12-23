@@ -36,6 +36,7 @@ export default function HomePage() {
   const router = useRouter();
   const [camera, setCamera] = useState<CameraInfo | null>(cachedCamera);
   const [events, setEvents] = useState<MotionEvent[]>(cachedEvents);
+  const [archiveMissing, setArchiveMissing] = useState(false);
   const [eventsLoaded, setEventsLoaded] = useState(cachedEvents.length > 0);
   // анимация появления — только при самом первом заходе, не при возвратах
   const [animate] = useState(!firstMountDone);
@@ -55,8 +56,13 @@ export default function HomePage() {
         })
         .catch(() => {})
         .finally(() => setEventsLoaded(true));
+    const loadStorage = () =>
+      apiJson<{ archive_missing: boolean }>("/api/storage")
+        .then((s) => setArchiveMissing(s.archive_missing))
+        .catch(() => {});
     loadCamera();
     loadEvents();
+    loadStorage();
     // подстраховка на случай, если WebSocket не проходит через чужой прокси
     const poll = setInterval(loadCamera, REFRESH_MS);
 
@@ -73,6 +79,7 @@ export default function HomePage() {
       ws.onopen = () => {
         loadCamera();
         loadEvents();
+        loadStorage();
       };
       ws.onmessage = (msg) => {
         try {
@@ -130,6 +137,12 @@ export default function HomePage() {
         </p>
       ) : (
         <div className="skeleton h-5 w-32 rounded" />
+      )}
+
+      {archiveMissing && (
+        <p role="alert" className="text-sm text-red-600">
+          Диск с архивом не найден. Новые видео сохраняются на другой диск, прежние пока не откроются.
+        </p>
       )}
 
       {!camera ? (
