@@ -9,6 +9,7 @@
 #include <tuple>
 #include <unordered_set>
 
+#include "../api/common.hpp"
 #include "../media/archive_range.hpp"
 
 namespace fs = std::filesystem;
@@ -92,8 +93,8 @@ Exporter::Created Exporter::create(const std::string& start_iso, const std::stri
 std::optional<Exporter::ExportInfo> Exporter::get(long long id) {
     return db_.tx([&](pqxx::work& w) -> std::optional<ExportInfo> {
         const auto r = w.exec_params(
-            "SELECT id, status, file_path, start_time::text, end_time::text "
-            "FROM exports WHERE id=$1", id);
+            "SELECT id, status, file_path, " + api::iso("start_time") + ", " + api::iso("end_time") +
+            " FROM exports WHERE id=$1", id);
         if (r.empty()) return std::nullopt;
         ExportInfo info;
         info.id = r[0]["id"].as<long long>();

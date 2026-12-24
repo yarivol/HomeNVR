@@ -45,6 +45,14 @@ inline crow::json::rvalue json_object(const crow::request& req) {
     return body;
 }
 
+inline constexpr char kPortError[] = "Порт ONVIF должен быть целым числом от 1 до 65535";
+
+inline int onvif_port(const crow::json::rvalue& value) {
+    if (value.nt() != crow::json::num_type::Unsigned_integer) return 0;
+    const auto port = value.u();
+    return port >= 1 && port <= 65535 ? static_cast<int>(port) : 0;
+}
+
 // Имя нового пользователя. Пробелы по краям убираем: телефон при автоподстановке добавляет их
 // сам, и войти с таким именем потом не получалось. Пустая строка: имя не годится (длиннее
 // 64 символов, считая русские буквы по одной)

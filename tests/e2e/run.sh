@@ -208,17 +208,30 @@ check "и файлы за это время есть" sql_ge "SELECT count(*) FR
 check "обычная камера снова пишется" until_ok 60 status_is recording running
 
 echo "=== камера пускает мало подключений"
-for limit in 2 1; do
+for limit in 2 one 1; do
+  PORT=856$limit WHAT="подключений $limit"
+  [ $limit = one ] && PORT=8571 WHAT="новое подключение выбивает прежнее"
   EVENTS=$(sql "SELECT count(*) FROM motion_events")
   T0=$(date -u +%FT%TZ)
-  api -X PATCH $BASE/api/camera -d "{\"rtsp_url\":\"rtsp://fussy:856$limit/main\",\"rtsp_sub_url\":\"\"}" >/dev/null
+  api -X PATCH $BASE/api/camera -d "{\"rtsp_url\":\"rtsp://fussy:$PORT/main\",\"rtsp_sub_url\":\"\"}" >/dev/null
   sleep 5
-  check "подключений $limit: запись идёт" until_ok 120 sql_ge "SELECT count(*) FROM recordings WHERE started_at > '$T0' AND started_at < now() - interval '20 s' AND ended_at IS NULL" 1
-  check "подключений $limit: эфир идёт" until_ok 60 code_is /stream/live/index.m3u8 200
-  check "подключений $limit: движение ищется" until_ok 120 sql_ge "SELECT count(*) FROM motion_events WHERE recording_id IS NOT NULL AND thumbnail_path IS NOT NULL" $((EVENTS + 1))
-  check "подключений $limit: всё идёт одновременно" bash -c "for i in \$(seq 10); do sleep 2; curl -sf -b $JAR -o /dev/null $BASE/stream/live/index.m3u8 && curl -s -b $JAR $BASE/api/system/status | grep -q '\"recording\":\"running\"' || exit 1; done"
-  check "подключений $limit: проверка камеры не пугает" grep -q '"rtsp":{[^}]*"ok":true' <(api -X POST $BASE/api/camera/test -d '{}')
+  check "$WHAT: запись идёт" until_ok 120 sql_ge "SELECT count(*) FROM recordings WHERE started_at > '$T0' AND started_at < now() - interval '20 s' AND ended_at IS NULL" 1
+  check "$WHAT: эфир идёт" until_ok 60 code_is /stream/live/index.m3u8 200
+  check "$WHAT: движение ищется" until_ok 120 sql_ge "SELECT count(*) FROM motion_events WHERE recording_id IS NOT NULL AND thumbnail_path IS NOT NULL" $((EVENTS + 1))
+  check "$WHAT: всё идёт одновременно" bash -c "for i in \$(seq 10); do sleep 2; curl -sf -b $JAR -o /dev/null $BASE/stream/live/index.m3u8 && curl -s -b $JAR $BASE/api/system/status | grep -q '\"recording\":\"running\"' || exit 1; done"
+  check "$WHAT: проверка камеры не пугает" grep -q '"rtsp":{[^}]*"ok":true' <(api -X POST $BASE/api/camera/test -d '{}')
 done
+check "неверный новый пароль такая проверка не хвалит" grep -q '"rtsp":{[^}]*"ok":false' <(api -X POST $BASE/api/camera/test -d '{"password":"не тот"}')
+# место у камеры одно, и занять его первой должна запись
+T0=$(date -u +%FT%TZ)
+for kind in backend test-camera; do
+  docker restart -t 30 homenvr-$kind >/dev/null
+  sleep 5
+  until_ok 60 status_is recording running
+  sleep 15
+done
+GAP=$(sql "SELECT coalesce(max(extract(epoch FROM gap)), 0)::int FROM (SELECT lead(started_at) OVER (ORDER BY started_at) - ended_at AS gap, ended_at FROM recordings) x WHERE ended_at > '$T0'")
+check "после перезапусков запись подключается первой (пропало $GAP с)" test "$GAP" -le 8
 # движение, найденное в эфире, видно позже: начало события всё равно должно попасть в запись
 api -X PATCH $BASE/api/admin/settings -d '{"recording_mode":"motion","pre_buffer_sec":1,"motion_cooldown_sec":2}' >/dev/null
 sleep 40
@@ -391,6 +404,10 @@ sql "UPDATE system_settings SET value='0.9' WHERE key='max_storage_usage'" >/dev
 check "неверная настройка объяснена словами" grep -q 'от 50 до 95' \
   <(api -X PATCH $BASE/api/admin/settings -d '{"max_storage_usage":0.1}')
 api -X PATCH $BASE/api/admin/settings -d '{"recording_mode":"continuous"}' >/dev/null
+# камера с одним подключением: эфир и движение живут на пакетах рекордера
+api -X PATCH $BASE/api/camera -d '{"rtsp_url":"rtsp://fussy:8561/main","rtsp_sub_url":""}' >/dev/null
+sleep 5
+until_ok 120 code_is /stream/live/index.m3u8 200
 # оставляем на диске 200 МБ и старую копию для просмотра на 500 МБ
 sql "UPDATE system_settings SET value='false' WHERE key='overwrite_enabled'" >/dev/null
 watch_last() { code -X POST -H 'Content-Type: application/json' $BASE/api/archive/session \
@@ -404,6 +421,8 @@ on_disk 'fallocate -l 500M /d/fill2'
 check "места нет совсем: просмотр отказан, база цела" test "$(watch_last)" = 503
 # иначе она доела бы диск до нуля, и база бы больше не поднялась
 check "запись остановлена, и об этом сказано" until_ok 20 body_has /api/storage '"disk_full":true'
+sleep 15
+check "а эфир на единственном подключении при этом идёт" code_is /stream/live/index.m3u8 200
 check "для базы держится запас" back test -s /data/thumbnails/.reserve
 check "запас не раздаётся как картинка" code_is /api/thumbnails/.reserve 404
 on_disk 'fallocate -l $(($(df -k /d | awk "END { print \$4 }") - 20480))K /d/fill3'
@@ -421,6 +440,8 @@ check "и в состоянии системы запись с ошибкой" s
 on_disk 'rm /d/recordings/camera && mv /d/away /d/recordings/camera'
 check "диск ожил: запись пошла сама" until_ok 60 status_is recording running
 check "и предупреждения больше нет" until_ok 20 body_has /api/storage '"disk_failed":false'
+api -X POST $BASE/api/camera/autodetect -d '{}' >/dev/null
+until_ok 60 status_is recording running
 
 echo "=== база потеряна, а диск полон"
 check "есть что возвращать" until_ok 150 sql_ge "SELECT count(*) FROM recordings WHERE ended_at IS NOT NULL" 1

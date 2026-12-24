@@ -57,13 +57,15 @@ void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::st
             // H5: все обращения к вложенным полям camera — только через
             // проверяемые чтения, исключение из .s()/.i() не покидает handler
             std::optional<std::string> c_name, c_ip, c_user, c_pass, c_rtsp, c_rtsp_sub;
-            std::optional<int> c_port;
+            int c_port = 80;
             try {
                 if (body.has("camera")) {
                     const auto& c = body["camera"];
                     c_name  = std::string(c["name"].s());
                     c_ip    = std::string(c["ip"].s());
-                    c_port  = static_cast<int>(c["onvif_port"].i());
+                    if (!c.has("onvif_port")) return json_error(400, kPortError);
+                    c_port = onvif_port(c["onvif_port"]);
+                    if (!c_port) return json_error(400, kPortError);
                     c_user  = std::string(c["username"].s());
                     c_pass  = std::string(c["password"].s());
                     if (c.has("rtsp_url") && !std::string(c["rtsp_url"].s()).empty()) {
@@ -105,7 +107,7 @@ void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::st
                             "VALUES (1, $1, $2, $3, $4, $5) "
                             "ON CONFLICT (id) DO UPDATE SET name=$1, ip_address=$2, onvif_port=$3, "
                             "username=$4, password_encrypted=$5, updated_at=now()",
-                            *c_name, *c_ip, c_port.value_or(80), *c_user,
+                            *c_name, *c_ip, c_port, *c_user,
                             crypto::encrypt(*c_pass, key_hex));
 
                         // RTSP URL'ы — зашифрованы, наружу не отдаются (ТЗ §39)
@@ -117,6 +119,8 @@ void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::st
                     return true;
                 });
                 if (!created) return json_error(403, "Система уже настроена");
+            } catch (const pqxx::broken_connection&) {
+                throw;
             } catch (const std::exception& e) {
                 spdlog::error("POST /api/setup failed: {}", e.what());
                 return json_error(500, "Внутренняя ошибка сервера");
@@ -132,9 +136,12 @@ void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::st
                 bool found = false;
                 try {
                     const auto streams =
-                        discovery::find_streams(*c_ip, c_port.value_or(80), *c_user, *c_pass);
+                        discovery::find_streams(*c_ip, c_port, *c_user, *c_pass);
                     found = streams.main.has_value();
-                    db.tx([&](pqxx::work& w) { discovery::save(w, key_hex, streams); });
+                    db.tx([&](pqxx::work& w) { discovery::save(w, key_hex, streams, c_rtsp_sub.has_value()); });
+                } catch (const pqxx::broken_connection&) {
+                    reload_streams();  // Введённые вручную настройки уже сохранены
+                    throw;
                 } catch (const std::exception& e) {
                     spdlog::error("setup: camera discovery failed: {}", e.what());
                 }

@@ -42,7 +42,7 @@ public:
     struct Recorder {
         PacketTap* tap;
         std::function<std::string()> codec;
-        std::function<long long()> last_packet_ms;
+        std::function<long long()> others_ms;  // когда видео последний раз получал кто-то кроме эфира
     };
     void set_sharing(ConnectionSharing* sharing, Recorder recorder) {
         sharing_ = sharing;
@@ -70,6 +70,8 @@ private:
     // Открывает камеру и выбирает поток для показа. false — показывать нечего
     bool pick_source(std::string& url, std::string& codec, rtsp::Audio& audio);
 
+    void count_refusal();  // камера не пустила; третий раз подряд — подключения объединяются
+
     // То же, но от рекордера: false — он сам пока без видео
     bool pick_recorder(std::string& codec, rtsp::Audio& audio);
     bool playable(const std::string& codec);
@@ -85,6 +87,7 @@ private:
     ConnectionSharing* sharing_ = nullptr;
     Recorder recorder_;
     RefusalCounter refusals_;  // только поток run()
+    bool produced_ = false;    // последний ffmpeg дал хоть один кусок; тоже
     std::atomic<long long> last_camera_ms_{0};
 
     std::atomic<bool> running_{false};

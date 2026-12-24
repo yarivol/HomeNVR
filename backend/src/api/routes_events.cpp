@@ -17,6 +17,8 @@ void register_events_routes(crow::SimpleApp& app, db::Database& db,
         if (!auth::require_user(req, db)) return json_error(401, "Нет авторизации");
 
         const auto range = period(req);
+        if (!range && (req.url_params.get("from") || req.url_params.get("to")))
+            return json_error(400, "Некорректный период времени");
         const char* date = req.url_params.get("date");
         if (!range && date && !valid_date_str(date)) return json_error(400, "Некорректный формат даты");
         try {
@@ -49,6 +51,8 @@ void register_events_routes(crow::SimpleApp& app, db::Database& db,
                 res["events"] = std::move(list);
                 return crow::response(200, res);
             });
+        } catch (const pqxx::broken_connection&) {
+            throw;
         } catch (const std::exception& e) {
             spdlog::error("GET /api/events failed: {}", e.what());
             return json_error(500, "Внутренняя ошибка сервера");

@@ -5,6 +5,12 @@
 
 namespace discovery {
 
+std::optional<Stream> resolve(OnvifClient& onvif, const OnvifProfile& profile) {
+    std::string uri;
+    if (!onvif.get_stream_uri(profile.token, uri) || !rtsp::valid_url(uri)) return std::nullopt;
+    return Stream{rtsp::strip_credentials(uri), profile.width, profile.height};
+}
+
 Result find_streams(const std::string& ip, int port, const std::string& user, const std::string& pass) {
     Result res;
     if (ip.empty()) return res;
@@ -17,21 +23,16 @@ Result find_streams(const std::string& ip, int port, const std::string& user, co
     }
     res.onvif = true;
 
-    auto resolve = [&](const OnvifProfile& p) -> std::optional<Stream> {
-        std::string uri;
-        if (!onvif.get_stream_uri(p.token, uri) || !rtsp::valid_url(uri)) return std::nullopt;
-        return Stream{rtsp::strip_credentials(uri), p.width, p.height};
-    };
     // запись — самый крупный профиль, движение и live — самый мелкий (ТЗ §73.3)
     // Выключенный профиль камера показывает в списке, но адреса не даёт: берём следующий
     auto first = res.profiles.begin();
-    while (first != res.profiles.end() && !(res.main = resolve(*first))) ++first;
+    while (first != res.profiles.end() && !(res.main = resolve(onvif, *first))) ++first;
     if (!res.main) {
         res.rejected = onvif.rejected();
         return res;
     }
     for (auto last = res.profiles.end() - 1; last != first && !res.sub; --last) {
-        res.sub = resolve(*last);
+        res.sub = resolve(onvif, *last);
         if (res.sub && res.sub->url == res.main->url) res.sub.reset();
     }
     return res;
@@ -47,10 +48,11 @@ void save_url(pqxx::work& w, const std::string& key_hex, bool is_sub, const std:
         is_sub ? "sub" : "main", is_sub, crypto::encrypt(url, key_hex), width, height);
 }
 
-void save(pqxx::work& w, const std::string& key_hex, const Result& r) {
+void save(pqxx::work& w, const std::string& key_hex, const Result& r, bool keep_sub) {
     if (r.main) save_url(w, key_hex, false, r.main->url, r.main->width, r.main->height);
-    if (r.main) save_url(w, key_hex, true, r.sub ? r.sub->url : "", r.sub ? r.sub->width : 0,
-                         r.sub ? r.sub->height : 0);
+    if (r.main && !keep_sub)
+        save_url(w, key_hex, true, r.sub ? r.sub->url : "", r.sub ? r.sub->width : 0,
+                 r.sub ? r.sub->height : 0);
     if (r.onvif)
         w.exec_params("UPDATE camera SET manufacturer=$1, model=$2, updated_at=now() WHERE id=1",
                       r.device.manufacturer, r.device.model);

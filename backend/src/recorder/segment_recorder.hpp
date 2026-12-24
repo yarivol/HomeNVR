@@ -40,6 +40,9 @@ public:
     // Камера прямо сейчас отдаёт данные (видеопакет был в последние 10 с)
     bool receiving() const;
 
+    // Проверка нашла камеру: подключаемся сразу, не дожидаясь своей очереди
+    void camera_found() { wake_ = true; }
+
     // Когда пришёл последний кадр (steady-часы, мс), 0 — потока нет
     long long last_packet_ms() const { return last_packet_ms_; }
 
@@ -50,8 +53,9 @@ public:
         others_ms_ = std::move(others);
         motion_lag_ = std::move(motion_lag);
     }
-    // Те же пакеты для эфира, если камера не пускает его саму
-    PacketTap& tap() { return tap_; }
+    // Те же пакеты для эфира и детектора движения, если камера не пускает их самих
+    PacketTap& live_tap() { return live_tap_; }
+    PacketTap& motion_tap() { return motion_tap_; }
     std::string video_codec() {
         std::lock_guard lock(mutex_);
         return video_codec_;
@@ -81,18 +85,19 @@ private:
     std::string current_url();
     int setting_int(const char* key, int fallback);
     std::string recording_mode();
-    void interruptible_sleep(int seconds);
+    bool interruptible_sleep(int seconds);  // true — разбудил camera_found()
     void emit(const char* event);
 
     db::Database& db_;
     std::string root_;
     SegmentWriter writer_;
 
-    PacketTap tap_;
+    PacketTap live_tap_{"live"}, motion_tap_{"motion"};
     ConnectionSharing* sharing_ = nullptr;
     std::function<long long()> others_ms_;
     std::function<double()> motion_lag_;
-    RefusalCounter refusals_;  // только поток run()
+    RefusalCounter refusals_;      // только поток run()
+    Miss miss_ = Miss::Refused;    // почему сорвалась последняя сессия; тоже
     std::string video_codec_;
 
     EventFn event_fn_;
@@ -103,6 +108,7 @@ private:
     std::atomic<bool> reload_requested_{false};
     std::atomic<bool> motion_active_{false};
     std::atomic<bool> no_space_{false};
+    std::atomic<bool> wake_{false};
     std::atomic<long long> last_motion_end_ms_{0};  // steady-часы, 0 — движения ещё не было
     std::atomic<long long> last_packet_ms_{0};      // steady-часы, 0 — данных нет
     std::atomic<long long> audio_since_ms_{0}, last_audio_ms_{0};  // steady-часы, звук без пауз

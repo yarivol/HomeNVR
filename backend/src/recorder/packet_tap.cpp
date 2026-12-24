@@ -1,6 +1,7 @@
 #include "packet_tap.hpp"
 
 #include <fcntl.h>
+#include <poll.h>
 #include <spdlog/spdlog.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -65,7 +66,14 @@ bool PacketTap::start(const AVFormatContext* in, int video, int audio) {
         s->time_base = in->streams[i]->time_base;
     }
     last_dts_.assign(mux_->nb_streams, AV_NOPTS_VALUE);
-    return avformat_write_header(mux_, nullptr) >= 0;
+    // без этого NUT копит указатель для перемотки по обе стороны отвода: 20 МБ в час
+    mux_->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
+    AVDictionary* opts = nullptr;
+    av_dict_set(&opts, "syncpoints", "none", 0);
+    av_dict_set(&opts, "write_index", "0", 0);
+    const int rc = avformat_write_header(mux_, &opts);
+    av_dict_free(&opts);
+    return rc >= 0;
 }
 
 void PacketTap::push(const AVFormatContext* in, int video, int audio, const AVPacket* src) {
@@ -76,7 +84,7 @@ void PacketTap::push(const AVFormatContext* in, int video, int audio, const AVPa
     if (!mux_) {
         if (!is_video || !(src->flags & AV_PKT_FLAG_KEY)) return;
         if (!start(in, video, audio)) {
-            spdlog::warn("live: видео от рекордера не упаковать");
+            spdlog::warn("{}: видео от рекордера не упаковать", who_);
             shut();
             return;
         }
@@ -114,13 +122,38 @@ void PacketTap::drain() {
         } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             break;
         } else {
-            shut();  // ffmpeg завершился
+            shut();  // получатель ушёл
             return;
         }
     }
     buffer_.erase(0, sent);
     if (buffer_.size() > kMaxBuffer) {
-        spdlog::warn("live: эфир не успевает за рекордером, начинаем заново");
+        spdlog::warn("{}: не успеваем за рекордером, начинаем заново", who_);
         shut();
     }
+}
+
+TapReader::TapReader(int fd, avx::Interrupt& irq) : fd_(fd), irq_(irq) {
+    auto* buf = static_cast<unsigned char*>(av_malloc(kIoBuffer));
+    if (buf) io_ = avio_alloc_context(buf, kIoBuffer, 0, this, &TapReader::on_read, nullptr, nullptr);
+    if (!io_) av_free(buf);
+}
+
+TapReader::~TapReader() {
+    if (io_) av_freep(&io_->buffer);
+    avio_context_free(&io_);
+    ::close(fd_);
+}
+
+int TapReader::on_read(void* self, std::uint8_t* data, int size) {
+    auto* r = static_cast<TapReader*>(self);
+    while (!avx::Interrupt::check(&r->irq_)) {
+        pollfd p{r->fd_, POLLIN, 0};
+        if (poll(&p, 1, 200) <= 0) continue;
+        const auto n = read(r->fd_, data, static_cast<std::size_t>(size));
+        if (n > 0) return static_cast<int>(n);
+        if (n == 0) return AVERROR_EOF;
+        if (errno != EINTR && errno != EAGAIN) return AVERROR(errno);
+    }
+    return AVERROR_EXIT;
 }

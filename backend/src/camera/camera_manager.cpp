@@ -8,6 +8,7 @@
 
 namespace {
 constexpr int kCheckIntervalSec = 30;    // мониторинг живого потока
+constexpr int kRecorderFirstSec = 8;     // дольше ждать нельзя: пропажу камеры надо показать
 constexpr int kReconnectBaseSec = 5;     // стартовый backoff
 constexpr int kReconnectMaxSec  = 60;    // максимальный backoff
 // неверный пароль сам не исправится, а частые попытки кончаются блокировкой
@@ -70,12 +71,19 @@ void CameraManager::interruptible_sleep(int seconds) {
     }
 }
 
+void CameraManager::let_recorder_first() {
+    for (int i = 0; i < kRecorderFirstSec * 10 && running_ && !reload_requested_; ++i) {
+        if (!sharing_ || !sharing_->recorder_first()) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+}
+
 void CameraManager::run() {
     int backoff = kReconnectBaseSec;
 
     while (running_) {
         // сразу после смены настроек рекордер ещё может дочитывать старый
-        // поток — в этот раз проверяем новый адрес честным подключением
+        // поток — ждём, пока он откроет новый, или проверяем адрес честным подключением
         const bool reloaded = reload_requested_.exchange(false);
         if (reloaded) {
             spdlog::info("camera settings changed, reconnecting");
@@ -84,9 +92,10 @@ void CameraManager::run() {
             set_state(CameraState::Disconnected);
         }
 
+        let_recorder_first();
         // Запись идёт, значит камера на связи. Адрес тут не спрашиваем: он в базе, и при её
         // перезапуске работающая камера на странице становилась «недоступной»
-        const bool live = !reloaded && alive_ && alive_();
+        const bool live = alive_ && alive_() && (!reloaded || (sharing_ && sharing_->recorder_in()));
         const std::string url = live ? "" : current_url();
         if (!live && url.empty()) {
             // камера ещё не настроена (setup wizard не завершён)
@@ -100,6 +109,15 @@ void CameraManager::run() {
             backoff = kReconnectBaseSec;
             rejected_ = false;
             set_state(CameraState::Connected);
+            if (live && sharing_ && sharing_->recheck_due()) {
+                const std::string extra = current_url();
+                const int drops = sharing_->recorder_drops();
+                if (!extra.empty()) {
+                    const bool ok = rtsp::probe(extra, 10, &running_);
+                    if (ok) interruptible_sleep(3);  // камера могла пустить нас вместо рекордера
+                    sharing_->recheck_done(ok && sharing_->recorder_drops() == drops);
+                }
+            }
             interruptible_sleep(kCheckIntervalSec);
         } else {
             if (denied && !rejected_) backoff = kRejectedBaseSec;

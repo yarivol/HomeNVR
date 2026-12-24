@@ -5,8 +5,8 @@
 
 class LiveClock {
 public:
-    // now — часы сервера, с; behind — насколько первый кадр отстаёт от настоящего момента
-    LiveClock(double now, double behind) : time_(now - behind), lag_(behind) {}
+    // first — когда снят первый кадр, часы сервера, с
+    explicit LiveClock(double first) : time_(first) {}
 
     // false — метки прыгнули (эфир перезапустился), отсчёт надо начинать заново
     bool feed(double pts, double now) {
@@ -36,7 +36,7 @@ public:
 private:
     static constexpr double kMaxReorder = 1, kMaxGap = 60, kWindow = 300, kNever = 1e9;
 
-    double time_, lag_, pts_ = 0;
+    double time_, lag_ = 0, pts_ = 0;
     bool started_ = false;
     double window_end_ = 0, window_min_ = kNever, usual_ = -1;
 };

@@ -126,6 +126,8 @@ void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& ex
         if (!auth::require_user(req, db)) return json_error(401, "Нет авторизации");
 
         const auto range = period(req);
+        if (!range && (req.url_params.get("from") || req.url_params.get("to")))
+            return json_error(400, "Некорректный период времени");
         const char* date = req.url_params.get("date");
         if (!range && !date) return json_error(400, "Укажите период from/to или дату (ГГГГ-ММ-ДД)");
         if (!range && !valid_date_str(date)) return json_error(400, "Некорректный формат даты");
@@ -154,6 +156,8 @@ void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& ex
                 res["recordings"] = std::move(list);
                 return crow::response(200, res);
             });
+        } catch (const pqxx::broken_connection&) {
+            throw;
         } catch (const std::exception& e) {
             spdlog::error("GET /api/recordings failed: {}", e.what());
             return json_error(500, "Внутренняя ошибка сервера");
@@ -184,11 +188,22 @@ void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& ex
             const ArchiveSlot slot(recorder);
             if (!slot.ok()) return slot.error();
 
+            // Видео может начаться раньше запроса, с предыдущего опорного кадра
+            const double seconds = db.tx([&](pqxx::work& w) {
+                return w.exec_params("SELECT EXTRACT(EPOCH FROM $2::timestamptz - $1::timestamptz)",
+                                     start, end)[0][0].as<double>();
+            });
+            if (seconds <= 0) return json_error(400, "Конец периода должен быть позже начала");
+            if (seconds > kMaxSessionSec)
+                return json_error(400, "Период для просмотра слишком длинный (максимум 2 часа)");
+
             media::ArchiveRange range;
             try {
                 range = media::find_range(db, recordings_path, start, end);
             } catch (const std::invalid_argument& e) {
                 return json_error(400, e.what());
+            } catch (const pqxx::broken_connection&) {
+                throw;
             } catch (const std::exception& e) {
                 spdlog::error("archive session failed: {}", e.what());
                 return json_error(500, "Внутренняя ошибка сервера");
@@ -197,9 +212,6 @@ void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& ex
             if (!media::browser_plays(range.codec))
                 return json_error(400, "Записи в формате " + media::codec_title(range.codec) +
                                            " браузер не играет, их можно только скачать");
-            // сессия — копия видео на диске; длинные периоды плеер берёт кусками
-            if (range.duration() > kMaxSessionSec)
-                return json_error(400, "Период для просмотра слишком длинный (максимум 2 часа)");
             range.limit_bytes(kMaxSessionBytes);
 
             if (!make_room(hls_path, range.bytes())) {

@@ -104,6 +104,18 @@ if [ -n "$PASS" ]; then
   t "GET /api/camera/video"     200 "$BASE/api/camera/video"
   t "PATCH /api/camera/video с мусором -> 400" 400 -X PATCH "$BASE/api/camera/video" \
     -H 'Content-Type: application/json' -d '{"fps":"много"}'
+
+  echo "=== неверные запросы объясняются, а не выполняются как попало ==="
+  j() { t "$1" "$2" -X "$3" "$BASE$4" -H 'Content-Type: application/json' -d "$5"; }
+  t "события: период без конца -> 400" 400 "$BASE/api/events?from=1"
+  t "записи: конец раньше начала -> 400" 400 "$BASE/api/recordings?from=2000&to=1000"
+  j "порт ONVIF 70000 -> 400" 400 PATCH /api/camera '{"onvif_port":70000}'
+  j "порт ONVIF словом -> 400" 400 POST /api/camera/test '{"onvif_port":"80"}'
+  j "дробные секунды -> 400" 400 PATCH /api/admin/settings '{"segment_duration_sec":60.9}'
+  j "пользователя уже нет: смена пароля -> 404" 404 PATCH /api/admin/users/999999 '{"password":"password3"}'
+  j "пользователя уже нет: удаление -> 404" 404 DELETE /api/admin/users/999999 '{}'
+  j "пароль из 4 русских букв -> 400" 400 POST /api/admin/users '{"username":"short","password":"тест"}'
+  j "просмотр дольше двух часов -> 400" 400 POST /api/archive/session '{"start":"2026-01-01T00:00:00Z","end":"2026-01-01T02:00:01Z"}'
 fi
 
 rm -f "$COOKIE"

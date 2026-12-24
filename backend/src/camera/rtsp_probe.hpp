@@ -14,8 +14,9 @@ enum class Audio { None, Silent, Playing };
 // codec — сюда записать название видеокодека (h264, hevc).
 // audio — есть ли звук на самом деле: бывает, что он объявлен, а микрофон выключен.
 // rejected — камера ответила, но логин или пароль ей не подошёл.
+// error — код ошибки подключения из libav, 0 — подключиться удалось.
 bool probe(const std::string& url, int timeout_sec = 10,
            const std::atomic<bool>* keep_running = nullptr, std::string* codec = nullptr,
-           bool* rejected = nullptr, Audio* audio = nullptr);
+           bool* rejected = nullptr, Audio* audio = nullptr, int* error = nullptr);
 
 }  // namespace rtsp

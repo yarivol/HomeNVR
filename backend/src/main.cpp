@@ -104,10 +104,6 @@ int main() {
     WsHub ws_hub;
     CameraManager cam;
 
-    cam.set_event_callback([&ws_hub](const std::string& event, const std::string& payload) {
-        ws_hub.broadcast(event, payload);
-    });
-
     // RTSP URL из БД: расшифровка + логин/пароль камеры, если их нет в самом
     // адресе. URL никогда не логируем. Пусто — камера не настроена или выключена.
     auto camera_url = [&db, &key_hex](bool prefer_sub) -> std::string {
@@ -147,6 +143,11 @@ int main() {
 
     cam.set_url_provider([camera_url] { return camera_url(false); });
     cam.set_alive_check([&recorder] { return recorder.receiving(); });
+    cam.set_sharing(&sharing);
+    cam.set_event_callback([&ws_hub, &recorder](const std::string& event, const std::string& payload) {
+        if (event == "camera.connected") recorder.camera_found();
+        ws_hub.broadcast(event, payload);
+    });
 
     // Хранилище (Phase 3): circular overwrite, предупреждения о заполнении,
     // чистка событий/thumbnails старше архива и устаревших HLS-сессий
@@ -175,13 +176,13 @@ int main() {
 
     recorder.set_sharing(&sharing, [&motion, &live] { return std::max(motion.last_camera_ms(), live.last_camera_ms()); },
                          [&motion] { return motion.lag_sec(); });
-    motion.set_sharing(&sharing, [&recorder] { return recorder.last_packet_ms(); },
-                       [&live] { return live.unplayable_codec().empty() ? live.playlist() : ""; });
-    live.set_sharing(&sharing, {&recorder.tap(), [&recorder] { return recorder.video_codec(); },
-                                [&recorder] { return recorder.last_packet_ms(); }});
-    sharing.set_on_change([&motion, &live, &sharing] {
+    motion.set_sharing(&sharing, [&recorder, &live] { return std::max(recorder.last_packet_ms(), live.last_camera_ms()); },
+                       [&live] { return live.unplayable_codec().empty() ? live.playlist() : ""; }, &recorder.motion_tap());
+    live.set_sharing(&sharing, {&recorder.live_tap(), [&recorder] { return recorder.video_codec(); },
+                                [&recorder, &motion] { return std::max(recorder.last_packet_ms(), motion.last_camera_ms()); }});
+    sharing.set_on_change([&motion, &live](bool live_changed) {
         motion.reload();
-        if (sharing.level() != ConnectionSharing::kMotionFromLive) live.reload();
+        if (live_changed) live.reload();
     });
     recorder.start();  // первым: запись важнее всего, а мест у камеры может не хватить
     cam.start();
@@ -196,8 +197,8 @@ int main() {
     exporter.start();
 
     const std::function<void()> reload_streams = [&] {
-        cam.reload();  // первым: снимает запрет после неверного пароля
         sharing.reset();
+        cam.reload();  // до остальных: снимает запрет после неверного пароля
         recorder.reload();
         motion.reload();
         live.reload();

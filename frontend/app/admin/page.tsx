@@ -4,7 +4,7 @@
 import { PageSkeleton, SkeletonRows } from "@/components/Skeleton";
 import ZoneEditor, { type Zones } from "@/components/ZoneEditor";
 import { apiJson } from "@/lib/api";
-import { cameraTestText, type CameraTest } from "@/lib/cameraTest";
+import { cameraTestText, onvifPort, type CameraTest } from "@/lib/cameraTest";
 import type { CameraInfo } from "@/lib/types";
 import { useAuth } from "@/lib/useAuth";
 import Link from "next/link";
@@ -35,14 +35,36 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : "Ошибка"
 
 type Settings = Record<string, unknown>;
 
+const RETRY_MS = 5000;
+
+// Данные вкладки. База или сервер перезапускаются за секунды, поэтому после ошибки пробуем снова
+function useLoad(load: () => Promise<unknown>): string {
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let alive = true;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const attempt = () =>
+      load()
+        .then(() => { if (alive) setError(""); })
+        .catch((e) => {
+          if (!alive) return;
+          setError(errText(e));
+          retry = setTimeout(attempt, RETRY_MS);
+        });
+    attempt();
+    return () => {
+      alive = false;
+      clearTimeout(retry);
+    };
+  }, [load]);
+  return error;
+}
+
 // Настройки грузим до показа формы: если показать значения по умолчанию, а
 // запрос упал, «Сохранить» молча затрёт ими настоящие
 function useSettings(): { settings: Settings | null; error: string } {
   const [settings, setSettings] = useState<Settings | null>(null);
-  const [error, setError] = useState("");
-  useEffect(() => {
-    apiJson<Settings>("/api/admin/settings").then(setSettings).catch((e) => setError(errText(e)));
-  }, []);
+  const error = useLoad(useCallback(() => apiJson<Settings>("/api/admin/settings").then(setSettings), []));
   return { settings, error };
 }
 
@@ -141,7 +163,6 @@ export default function AdminPage() {
 /* ---------------- Камера (ТЗ §44) ---------------- */
 function CameraTab() {
   const [info, setInfo] = useState<CameraInfo | null>(null);
-  const [loadError, setLoadError] = useState("");
   const [form, setForm] = useState({
     name: "", ip: "", onvif_port: "80", username: "", password: "", rtsp_url: "", rtsp_sub_url: "",
   });
@@ -156,9 +177,7 @@ function CameraTab() {
       username: c.username ?? "", password: "", rtsp_url: "", rtsp_sub_url: "",
     });
   }, []);
-  useEffect(() => {
-    load().catch((e) => setLoadError(errText(e)));
-  }, [load]);
+  const loadError = useLoad(load);
 
   if (!info) return <Loading error={loadError} rows={6} />;
 
@@ -169,7 +188,7 @@ function CameraTab() {
   });
   // секреты и адреса потоков сервер не отдаёт; пустое поле значит «не менять»
   const payload = () => ({
-    name: form.name, ip: form.ip.trim(), onvif_port: Number(form.onvif_port) || 80, username: form.username,
+    name: form.name, ip: form.ip.trim(), onvif_port: onvifPort(form.onvif_port), username: form.username,
     ...(form.password ? { password: form.password } : {}),
     ...(form.rtsp_url ? { rtsp_url: form.rtsp_url.trim() } : {}),
     ...(form.rtsp_sub_url ? { rtsp_sub_url: form.rtsp_sub_url.trim() } : {}),
@@ -258,7 +277,7 @@ function CameraTab() {
         <button className={btn} disabled={busy} onClick={() => run("Сохраняем…", patch(payload(), "Сохранено"))}>
           Сохранить
         </button>
-        <button className={btnLight} disabled={busy || !(form.ip.trim() || form.rtsp_url)}
+        <button className={btnLight} disabled={busy || !(form.ip.trim() || form.rtsp_url || main)}
           onClick={() => run("Проверяем…", test)}>
           Проверить
         </button>
@@ -283,36 +302,37 @@ type VideoInfo = {
 
 function VideoTab() {
   const [info, setInfo] = useState<VideoInfo | null>(null);
-  const [loadErr, setLoadErr] = useState("");
   const [res, setRes] = useState("");        // "WxH"
   const [fps, setFps] = useState(0);
   const [bitrate, setBitrate] = useState(0);
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    apiJson<VideoInfo>("/api/camera/video")
-      .then((r) => {
-        setInfo(r);
-        if (r.config) {
-          setRes(`${r.config.width}x${r.config.height}`);
-          setFps(r.config.fps);
-          setBitrate(r.config.bitrate_kbps);
-        }
-      })
-      .catch((e) => setLoadErr(e instanceof Error ? e.message : "Ошибка загрузки"));
-  }, []);
+  const loadErr = useLoad(useCallback(async () => {
+    const r = await apiJson<VideoInfo>("/api/camera/video");
+    setInfo(r);
+    if (r.config) {
+      setRes(`${r.config.width}x${r.config.height}`);
+      setFps(r.config.fps);
+      setBitrate(r.config.bitrate_kbps);
+    }
+  }, []));
 
   async function save() {
     setBusy(true);
     setMsg("");
     try {
       const [w, h] = res.split("x").map(Number);
-      const r = await apiJson<{ config: VideoConfig }>("/api/camera/video", {
+      const r = await apiJson<{ config: VideoConfig; confirmed: boolean }>("/api/camera/video", {
         method: "PATCH",
         body: JSON.stringify({ width: w, height: h, fps, bitrate_kbps: bitrate }),
       });
-      setMsg(`Сохранено. Камера: ${r.config.width}x${r.config.height}, ${r.config.fps} fps, ${r.config.bitrate_kbps} кбит/с`);
+      const now = `${r.config.width}x${r.config.height}, ${r.config.fps} fps, ${r.config.bitrate_kbps} кбит/с`;
+      setMsg(
+        r.confirmed
+          ? `Сохранено. Камера: ${now}`
+          : `Камера приняла ${now}, но подтвердить изменения не смогла. Откройте эту вкладку через минуту и проверьте.`
+      );
     } catch (e) {
       setMsg(e instanceof Error ? e.message : "Ошибка");
     } finally {
@@ -493,10 +513,7 @@ interface StorageStats {
 function StorageTab() {
   const { settings, error } = useSettings();
   const [stats, setStats] = useState<StorageStats | null>(null);
-  const [statsError, setStatsError] = useState("");
-  useEffect(() => {
-    apiJson<StorageStats>("/api/storage").then(setStats).catch((e) => setStatsError(errText(e)));
-  }, []);
+  const statsError = useLoad(useCallback(() => apiJson<StorageStats>("/api/storage").then(setStats), []));
   if (!settings || !stats) return <Loading error={error || statsError} rows={6} />;
   return <StorageForm s={settings} stats={stats} />;
 }
@@ -604,9 +621,7 @@ function UsersTab() {
     () => apiJson<{ users: UserRow[] }>("/api/admin/users").then((r) => setUsers(r.users)),
     []
   );
-  useEffect(() => {
-    load().catch((e) => setMsg(errText(e)));
-  }, [load]);
+  const loadError = useLoad(load);
 
   async function run(path: string, method: string, body: object | undefined, done: string) {
     setMsg("");
@@ -640,7 +655,7 @@ function UsersTab() {
     }
   }
 
-  if (!users) return <Loading error={msg} />;
+  if (!users) return <Loading error={loadError} />;
 
   return (
     <div className={card}>

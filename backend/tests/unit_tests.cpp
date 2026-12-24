@@ -25,6 +25,7 @@
 #include "../src/motion/motion_analyzer.hpp"
 #include "../src/recorder/audio_transcoder.hpp"
 #include "../src/recorder/dts_smoother.hpp"
+#include "../src/recorder/packet_tap.hpp"
 
 namespace {
 int failed = 0, passed = 0;
@@ -331,6 +332,7 @@ void test_onvif_vendors() {
         VideoEncoderOptions o;
         CHECK(c.get_video_encoder_options("P1", "VP1", "H265", o) && o.fps_max == 25);
         VideoEncoderConfig cfg;
+        CHECK(!c.get_video_encoder_config("P1", cfg));  // 404
         cfg.raw_xml = "<trt:Configuration token=\"V\"/>";
         CHECK(!c.set_video_encoder_config(cfg));  // 404 вместо ответа камеры
     }
@@ -372,34 +374,195 @@ void test_onvif_vendors() {
 }
 
 void test_connection_sharing() {
+    using S = ConnectionSharing;
     // камера отказала мне трижды, а другим между попытками отдавала видео
     RefusalCounter r;
     CHECK(!r.failed(99'000, 100'000));
     CHECK(!r.failed(109'500, 110'000));
     CHECK(r.failed(119'500, 120'000));
+    // эфир сообщает о видео раз в 20 с, а попытки идут каждые 10
+    RefusalCounter rare;
+    int found = 0;
+    for (int i = 0; i < 6 && !found; ++i) found = rare.failed(100'000 + i / 2 * 20'000, 105'000 + i * 10'000) ? i : 0;
+    CHECK(found >= 2);
     // камера пропала для всех: это не отказ, сколько ни пробуй
     RefusalCounter gone;
     bool refused = false;
     for (int i = 0; i < 20; ++i) refused |= gone.failed(100'500, 100'000 + i * 10'000);
     CHECK(!refused);
 
-    ConnectionSharing s;
-    int changes = 0;
-    s.set_on_change([&] { ++changes; });
-    CHECK(s.level() == ConnectionSharing::kSeparate);
-    s.refused("эфир");
-    CHECK(s.level() == ConnectionSharing::kMotionFromLive && changes == 1);
-    s.refused("запись");  // место ещё не успело освободиться
-    CHECK(s.level() == ConnectionSharing::kMotionFromLive && changes == 1);
-    s.reset();
-    CHECK(s.level() == ConnectionSharing::kSeparate);
+    long long now = 1'000'000;
+    int changes = 0, live_changes = 0;
+    const auto make = [&] {
+        auto s = std::make_unique<S>([&now] { return now; });
+        s->set_on_change([&](bool live) { ++changes; live_changes += live; });
+        return s;
+    };
+    auto s = make();
+    CHECK(s->level() == S::kSeparate);
+    s->refused("эфир");
+    CHECK(s->level() == S::kMotionFromLive && changes == 1 && live_changes == 0);
+    s->refused("запись");  // место ещё не успело освободиться
+    CHECK(s->level() == S::kMotionFromLive && changes == 1);
+    now += 20'000;
+    s->refused("запись");
+    CHECK(s->level() == S::kLiveFromRecorder && changes == 2 && live_changes == 1);
+    s->reset();
+    CHECK(s->level() == S::kSeparate);
+
+    // рекордер подключается первым, но с двух неудач подряд остальных больше не держит
+    CHECK(s->recorder_first());
+    s->recorder_failed(Miss::Refused);
+    CHECK(s->recorder_first());
+    s->recorder_failed(Miss::Refused);
+    CHECK(!s->recorder_first() && !s->recorder_in());
+    s->recorder_lost(true);
+    CHECK(s->recorder_first());
+    s->recorder_connected();
+    CHECK(!s->recorder_first() && s->recorder_in());
+    s->reset();
+    CHECK(s->recorder_first() && !s->recorder_in());
+
+    const auto shared = [&] {
+        auto x = make();
+        x->recorder_connected();
+        x->refused("эфир");
+        now += 20'000;
+        x->refused("эфир");
+        return x;
+    };
+    // камера перезагружается десять минут: место за рекордером сохраняется
+    s = shared();
+    s->recorder_lost(true);
+    for (int i = 0; i < 60; ++i, now += 10'000) s->recorder_failed(Miss::Offline);
+    CHECK(s->level() == S::kLiveFromRecorder);
+    // а если основного потока больше нет, остальные снова смотрят камеру сами, хотя
+    // раньше рекордер подключался
+    for (int i = 0; i < 4; ++i, now += 10'000) s->recorder_failed(Miss::Broken);
+    CHECK(s->level() == S::kSeparate);
+    now += 20'000;
+    s->refused("движение");  // эфир и движение делятся и без рекордера
+    now += 20'000;
+    s->refused("эфир");
+    CHECK(s->level() == S::kMotionFromLive);
+    s->recorder_connected();
+    s->refused("эфир");
+    CHECK(s->level() == S::kLiveFromRecorder);
+
+    // отказ был случайным: понемногу возвращаемся
+    s = shared();
+    CHECK(!s->recheck_due());
+    now += 25 * 60'000;
+    CHECK(s->recheck_due());
+    live_changes = 0;
+    s->recheck_done(true);
+    CHECK(s->level() == S::kMotionFromLive && live_changes == 1 && !s->recheck_due());
+    now += 25 * 60'000;
+    CHECK(s->recheck_due());
+    s->recheck_done(true);
+    CHECK(s->level() == S::kSeparate && live_changes == 1);
+    // камера не отказывает, а выбивает рекордер каждым новым подключением
+    s = make();
+    for (int i = 0; i < 3; ++i, now += 10'000) { s->recorder_connected(); s->recorder_lost(true); }
+    CHECK(s->level() == S::kMotionFromLive && s->recorder_drops() == 3);
+    // сами переподключились после смены настроек: камера ни при чём
+    s = make();
+    for (int i = 0; i < 9; ++i, now += 5'000) { s->recorder_connected(); s->recorder_lost(false); }
+    CHECK(s->level() == S::kSeparate);
+    // а обрыв раз в час ничего не меняет
+    s = make();
+    for (int i = 0; i < 24; ++i, now += 3'600'000) { s->recorder_connected(); s->recorder_lost(true); }
+    CHECK(s->level() == S::kSeparate);
+    // камера и правда пускает одного: спрашиваем её всё реже
+    s = shared();
+    int asked = 0;
+    for (int minute = 0; minute < 24 * 60; ++minute, now += 60'000)
+        if (s->recheck_due()) { s->recheck_done(false); ++asked; }
+    CHECK(s->level() == S::kLiveFromRecorder && asked >= 3 && asked <= 8);
+}
+
+// Отвод от рекордера: пакеты доходят целыми, а память за долгую работу не растёт
+void test_packet_tap() {
+    const auto rss_mb = [] {
+        long pages = 0;
+        if (FILE* f = std::fopen("/proc/self/statm", "r")) {
+            if (std::fscanf(f, "%*s %ld", &pages) != 1) pages = 0;
+            std::fclose(f);
+        }
+        return static_cast<double>(pages) * static_cast<double>(sysconf(_SC_PAGESIZE)) / (1 << 20);
+    };
+    AVFormatContext* in = avformat_alloc_context();
+    AVStream* st = avformat_new_stream(in, nullptr);
+    st->time_base = {1, 90000};
+    st->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+    st->codecpar->codec_id = AV_CODEC_ID_H264;
+    st->codecpar->width = 640;
+    st->codecpar->height = 360;
+
+    constexpr int kCount = 1'000'000;  // больше двух суток видео
+    PacketTap tap("test");
+    avx::Interrupt irq;
+    irq.arm_seconds(120);
+    const int fd = tap.open(false);
+    CHECK(fd >= 0);
+    std::atomic<int> got{0}, bad{0};
+    std::thread reader([&] {
+        TapReader io(fd, irq);
+        AVFormatContext* f = avformat_alloc_context();
+        f->pb = io.io();
+        f->flags |= AVFMT_FLAG_NOPARSE | AVFMT_FLAG_NOFILLIN;
+        if (avformat_open_input(&f, "", av_find_input_format("nut"), nullptr) < 0) return;
+        AVPacket* pkt = av_packet_alloc();
+        std::int64_t last = -1;
+        while (av_read_frame(f, pkt) >= 0) {
+            if (pkt->size != 100 || pkt->pts <= last || pkt->data[0] != static_cast<std::uint8_t>(got)) ++bad;
+            last = pkt->pts;
+            ++got;
+            av_packet_unref(pkt);
+        }
+        av_packet_free(&pkt);
+        avformat_close_input(&f);
+    });
+    double before = 0;
+    AVPacket* pkt = av_packet_alloc();
+    for (int i = 0; i < kCount; ++i) {
+        if (av_new_packet(pkt, 100) != 0) break;
+        std::fill_n(pkt->data, 100, static_cast<std::uint8_t>(i));
+        pkt->stream_index = 0;
+        pkt->pts = pkt->dts = i * 6000LL;
+        if (i % 2 == 0) pkt->flags |= AV_PKT_FLAG_KEY;  // чаще некуда: каждый опорный кадр копился в указателе
+        tap.push(in, 0, -1, pkt);
+        av_packet_unref(pkt);
+        while (i - got > 5000 && !avx::Interrupt::check(&irq)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (i == kCount / 10) before = rss_mb();
+    }
+    const double grown = rss_mb() - before;
+    tap.close();
+    reader.join();
+    av_packet_free(&pkt);
+    avformat_free_context(in);
+    CHECK(got == kCount && bad == 0);
+    if (grown > 10) std::printf("память отвода выросла на %.0f МБ\n", grown);
+    CHECK(grown <= 10);
+
+    // получателя прервали: ждать кадра он не остаётся
+    std::atomic<bool> running{true};
+    avx::Interrupt stop(&running);
+    PacketTap quiet("test");
+    TapReader waiting(quiet.open(false), stop);
+    std::thread stopper([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        running = false;
+    });
+    CHECK(avio_r8(waiting.io()) == 0 && avio_feof(waiting.io()));
+    stopper.join();
 }
 
 // Эфир приходит кусками по 2 с, а часы камеры за сутки уходят на 17 с
 void test_live_clock() {
     for (const double drift : {0.0002, -0.0002}) {
         const double start = 1000, segment = 2, step = 0.2;
-        LiveClock clock(start + segment + 0.5, segment + 0.5);  // первый кусок прочитан через 0,5 с
+        LiveClock clock(start);
         double worst = 0;
         bool ok = true;
         for (int s = 0; s < 86400 / 2; ++s) {
@@ -582,6 +745,7 @@ int main() {
     test_onvif_vendors();
     test_connection_sharing();
     test_live_clock();
+    test_packet_tap();
     test_audio_gaps();
     test_dts();
     test_probe_file();

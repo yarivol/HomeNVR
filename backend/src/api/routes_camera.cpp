@@ -5,7 +5,9 @@
 
 #include <spdlog/spdlog.h>
 
+#include <chrono>
 #include <optional>
+#include <thread>
 #include <vector>
 
 #include "../auth/session.hpp"
@@ -44,7 +46,7 @@ std::optional<Creds> load_creds(db::Database& db, const std::string& key_hex) {
 Creds creds_from(const crow::json::rvalue& body, const std::optional<Creds>& saved) {
     Creds c = saved.value_or(Creds{});
     if (body.has("ip")) c.ip = body["ip"].s();
-    if (body.has("onvif_port")) c.port = static_cast<int>(body["onvif_port"].i());
+    if (body.has("onvif_port")) c.port = onvif_port(body["onvif_port"]);
     if (body.has("username")) c.user = body["username"].s();
     if (body.has("password") && !std::string(body["password"].s()).empty()) c.pass = body["password"].s();
     return c;
@@ -58,6 +60,21 @@ std::string saved_url(db::Database& db, const std::string& key_hex, bool is_sub)
     });
 }
 
+// Профиль, с которого идёт запись. Адрес могли вписать руками, и с ответом камеры он
+// не совпадёт: тогда это первый профиль с потоком, как при автопоиске
+std::optional<OnvifProfile> recording_profile(OnvifClient& onvif, const std::vector<OnvifProfile>& profiles,
+                                              const std::string& url) {
+    const auto recorded = rtsp::strip_credentials(url);
+    std::optional<OnvifProfile> first;
+    for (const auto& p : profiles) {
+        const auto stream = discovery::resolve(onvif, p);
+        if (!stream) continue;
+        if (recorded.empty() || stream->url == recorded) return p;
+        if (!first) first = p;
+    }
+    return first;
+}
+
 // Всё, от чего зависит подключение к камере. nullopt — прочитать не вышло,
 // тогда считаем, что изменилось всё
 std::optional<std::vector<std::string>> stream_config(db::Database& db, const std::string& key_hex) {
@@ -69,6 +86,8 @@ std::optional<std::vector<std::string>> stream_config(db::Database& db, const st
         });
         return std::vector<std::string>{c.ip, std::to_string(c.port), c.user, c.pass, enabled,
                                         saved_url(db, key_hex, false), saved_url(db, key_hex, true)};
+    } catch (const pqxx::broken_connection&) {
+        throw;
     } catch (const std::exception& e) {
         spdlog::warn("camera: прежние настройки не прочитаны: {}", e.what());
         return std::nullopt;
@@ -127,6 +146,8 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                 res["profiles"] = std::move(list);
                 res["key_changed"] = !readable;
             });
+        } catch (const pqxx::broken_connection&) {
+            throw;
         } catch (const std::exception& e) {
             spdlog::error("GET /api/camera failed: {}", e.what());
             return json_error(500, "Внутренняя ошибка сервера");
@@ -151,7 +172,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
             try {
                 if (body.has("name"))     v_name = std::string(body["name"].s());
                 if (body.has("ip"))       v_ip = std::string(body["ip"].s());
-                if (body.has("onvif_port")) v_port = static_cast<int>(body["onvif_port"].i());
+                if (body.has("onvif_port")) v_port = onvif_port(body["onvif_port"]);
                 if (body.has("username")) v_user = std::string(body["username"].s());
                 if (body.has("password")) v_pass = std::string(body["password"].s());
                 if (body.has("enabled"))  v_enabled = body["enabled"].b();
@@ -160,8 +181,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
             } catch (const std::exception&) {
                 return json_error(400, "Неверный тип значения");
             }
-            if (v_port.has_value() && (*v_port < 1 || *v_port > 65535))
-                return json_error(400, "Порт должен быть 1–65535");
+            if (v_port && !*v_port) return json_error(400, kPortError);
             if (v_rtsp.has_value() && !v_rtsp->empty() && !rtsp::valid_url(*v_rtsp))
                 return json_error(400, "RTSP URL должен начинаться с rtsp://");
             if (v_rtsp_sub.has_value() && !v_rtsp_sub->empty() && !rtsp::valid_url(*v_rtsp_sub))
@@ -198,6 +218,8 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                 });
             } catch (const pqxx::data_exception&) {
                 return json_error(400, "Некорректные данные");
+            } catch (const pqxx::broken_connection&) {
+                throw;
             } catch (const std::exception& e) {
                 spdlog::error("PATCH /api/camera failed: {}", e.what());
                 return json_error(500, "Внутренняя ошибка сервера");
@@ -217,7 +239,12 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
 
             // Смена одного лишь названия не должна рвать запись. Форма всегда шлёт все
             // поля, поэтому смотрим на значения, а не на то, что прислали
-            if (!before || stream_config(db, key_hex) != before) reload_streams();
+            try {
+                if (!before || stream_config(db, key_hex) != before) reload_streams();
+            } catch (const pqxx::broken_connection&) {
+                reload_streams();  // Настройки уже сохранены, сравнить их не удалось
+                throw;
+            }
             crow::json::wvalue res;
             res["ok"] = true;
             return crow::response(200, res);
@@ -238,16 +265,19 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
             if (!body) return json_error(400, "Некорректный JSON");
             Creds c;
             std::string rtsp_url, sub_url;
-            bool same_camera = false;
+            const auto saved = load_creds(db, key_hex);
             try {
-                const auto saved = load_creds(db, key_hex);
                 c = creds_from(body, saved);
-                same_camera = saved && saved->ip == c.ip;
                 if (body.has("rtsp_url")) rtsp_url = body["rtsp_url"].s();
                 if (body.has("rtsp_sub_url")) sub_url = body["rtsp_sub_url"].s();
             } catch (const std::exception&) {
                 return json_error(400, "Неверный тип значения");
             }
+            if (c.port < 1 || c.port > 65535) return json_error(400, kPortError);
+            const bool same_camera = saved && saved->ip == c.ip;
+            const std::string recorded = same_camera ? saved_url(db, key_hex, false) : "";
+            if (rtsp_url.empty()) rtsp_url = recorded;
+            if (same_camera && sub_url.empty()) sub_url = saved_url(db, key_hex, true);
             if (c.ip.empty() && rtsp_url.empty())
                 return json_error(400, "Укажите IP-адрес камеры или RTSP URL");
             for (const auto& url : {rtsp_url, sub_url})
@@ -279,18 +309,15 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                 res["onvif"]["error"] = "Камера не отвечает по ONVIF";
             }
 
-            // 2. RTSP: указанный адрес, иначе сохранённый (с него идёт запись, его и
-            // надо проверить), а если адрес камеры в форме новый, то найденный
-            const std::string recorded = same_camera ? saved_url(db, key_hex, false) : "";
-            if (rtsp_url.empty()) rtsp_url = recorded;
-            if (same_camera && sub_url.empty()) sub_url = saved_url(db, key_hex, true);
+            // 2. Если адрес не указан и не сохранён, пробуем найденный через ONVIF
             if (rtsp_url.empty() && found.main) rtsp_url = found.main->url;
             if (!rtsp_url.empty()) {
                 std::string codec;
                 bool rejected = false;
                 bool ok = rtsp::probe(rtsp::with_credentials(rtsp_url, c.user, c.pass), 10, nullptr, &codec, &rejected);
                 // Камера не пустила лишнее подключение, но этот самый поток сейчас пишется
-                const bool recording = !ok && !rejected && rtsp_url == recorded && cam.state_str() == "connected";
+                const bool recording = !ok && !rejected && same_camera && rtsp_url == recorded &&
+                                       c.user == saved->user && c.pass == saved->pass && cam.state_str() == "connected";
                 ok = ok || recording;
                 res["rtsp"]["ok"] = ok;
                 res["rtsp"]["rejected"] = rejected;
@@ -311,13 +338,14 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
             const auto body = json_object(req);
             if (!body) return json_error(400, "Некорректный JSON");
             Creds c;
+            const auto saved = load_creds(db, key_hex);
             try {
-                c = creds_from(body, load_creds(db, key_hex));
+                c = creds_from(body, saved);
             } catch (const std::exception&) {
                 return json_error(400, "Неверный тип значения");
             }
+            if (c.port < 1 || c.port > 65535) return json_error(400, kPortError);
             if (c.ip.empty()) return json_error(400, "Укажите IP-адрес камеры");
-            if (c.port < 1 || c.port > 65535) return json_error(400, "Порт должен быть 1–65535");
 
             const auto found = discovery::find_streams(c.ip, c.port, c.user, c.pass);
             if (found.rejected)
@@ -337,6 +365,8 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                         c.ip, c.port, c.user, crypto::encrypt(c.pass, key_hex));
                     discovery::save(w, key_hex, found);
                 });
+            } catch (const pqxx::broken_connection&) {
+                throw;
             } catch (const std::exception& e) {
                 spdlog::error("camera autodetect failed: {}", e.what());
                 return json_error(500, "Внутренняя ошибка сервера");
@@ -380,14 +410,16 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                                             : "Камера не отвечает по ONVIF, удалённая настройка видео недоступна";
             return crow::response(200, res);
         }
-        if (!onvif.get_video_encoder_config(profiles.front().token, cfg)) {
+        const auto profile = recording_profile(onvif, profiles, saved_url(db, key_hex, false));
+        if (!profile || !onvif.get_video_encoder_config(profile->token, cfg)) {
             res["onvif"] = false;
-            res["error"] = "Камера не отдаёт конфигурацию видеокодировщика";
+            res["error"] = profile ? "Камера не отдаёт конфигурацию видеокодировщика"
+                                   : "Не удалось найти профиль ONVIF для потока записи";
             return crow::response(200, res);
         }
 
         res["onvif"] = true;
-        res["profile"] = profiles.front().name;
+        res["profile"] = profile->name;
         res["config"]["encoding"] = cfg.encoding;
         res["config"]["width"] = cfg.width;
         res["config"]["height"] = cfg.height;
@@ -396,7 +428,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
         res["config"]["quality"] = cfg.quality;
 
         VideoEncoderOptions opts;
-        if (onvif.get_video_encoder_options(profiles.front().token, cfg.token, cfg.encoding, opts)) {
+        if (onvif.get_video_encoder_options(profile->token, cfg.token, cfg.encoding, opts)) {
             std::vector<crow::json::wvalue> res_list;
             for (const auto& [w, h] : opts.resolutions) {
                 crow::json::wvalue item;
@@ -447,7 +479,9 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
 
             // полная текущая конфигурация — Set требует вернуть её целиком
             VideoEncoderConfig cfg;
-            if (!onvif.get_video_encoder_config(profiles.front().token, cfg))
+            const auto profile = recording_profile(onvif, profiles, saved_url(db, key_hex, false));
+            if (!profile) return json_error(400, "Не удалось найти профиль ONVIF для потока записи");
+            if (!onvif.get_video_encoder_config(profile->token, cfg))
                 return json_error(400, "Камера не отдаёт конфигурацию видеокодировщика");
 
             const int new_w = v_w.value_or(cfg.width);
@@ -460,7 +494,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
 
             // валидация по опциям камеры, если она их отдаёт
             VideoEncoderOptions opts;
-            if (onvif.get_video_encoder_options(profiles.front().token, cfg.token, cfg.encoding, opts)) {
+            if (onvif.get_video_encoder_options(profile->token, cfg.token, cfg.encoding, opts)) {
                 if ((v_w || v_h) && !opts.resolutions.empty()) {
                     bool ok = false;
                     for (const auto& [w, h] : opts.resolutions)
@@ -477,9 +511,14 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
             if (!onvif.set_video_encoder_config(cfg))
                 return json_error(400, "Не поддерживается камерой");
 
-            // перечитываем и проверяем, что камера применила значения
+            // После Set камера может ненадолго перезапустить кодировщик
             VideoEncoderConfig verify;
-            if (onvif.get_video_encoder_config(profiles.front().token, verify) &&
+            bool confirmed = false;
+            for (int attempt = 0; attempt < 3 && !confirmed; ++attempt) {
+                if (attempt) std::this_thread::sleep_for(std::chrono::seconds(1));
+                confirmed = onvif.get_video_encoder_config(profile->token, verify);
+            }
+            if (confirmed &&
                 (verify.width != new_w || verify.height != new_h ||
                  (new_fps > 0 && verify.fps != new_fps) ||
                  (new_br > 0 && verify.bitrate_kbps != new_br))) {
@@ -488,16 +527,18 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                 return json_error(400, "Камера не применила значения");
             }
 
-            spdlog::info("admin: видео-параметры камеры изменены: {}x{} fps={} bitrate={}",
-                         new_w, new_h, new_fps, new_br);
+            spdlog::info("admin: камера приняла настройки видео: {}x{} fps={} bitrate={}, проверено={}",
+                         new_w, new_h, new_fps, new_br, confirmed);
             // разрешение/частота сменились — всем потребителям нужен новый заголовок потока
             reload_streams();
             crow::json::wvalue res;
             res["ok"] = true;
-            res["config"]["width"] = new_w;
-            res["config"]["height"] = new_h;
-            res["config"]["fps"] = new_fps;
-            res["config"]["bitrate_kbps"] = new_br;
+            res["confirmed"] = confirmed;
+            const auto& result = confirmed ? verify : cfg;
+            res["config"]["width"] = result.width;
+            res["config"]["height"] = result.height;
+            res["config"]["fps"] = result.fps;
+            res["config"]["bitrate_kbps"] = result.bitrate_kbps;
             return crow::response(200, res);
         });
 }

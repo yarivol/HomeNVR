@@ -3,6 +3,7 @@
 Порт 8554: выключатель микрофона. Дорожка звука объявлена всегда, но пока есть
 файл /tmp/mute, сам звук не идёт. Так ведут себя камеры с выключенным микрофоном.
 Порты 8561 и 8562: камера пускает одно и два подключения, остальным отказывает.
+Порт 8571: подключение одно, но новое не отвергается, а выбивает прежнее.
 """
 import os
 import re
@@ -74,6 +75,17 @@ def serve(client, free, mutable):
             free.release()
 
 
+def listen_last(port):
+    server = socket.create_server(("", port))
+    last = None
+    while True:
+        client = server.accept()[0]
+        if last:
+            close(last)
+        last = client
+        threading.Thread(target=serve, args=(client, None, False), daemon=True).start()
+
+
 def listen(port, free=None, mutable=False):
     server = socket.create_server(("", port))
     while True:
@@ -83,4 +95,5 @@ def listen(port, free=None, mutable=False):
 open("/tmp/mute", "w").close()
 threading.Thread(target=listen, args=(8561, threading.Semaphore(1))).start()
 threading.Thread(target=listen, args=(8562, threading.Semaphore(2))).start()
+threading.Thread(target=listen_last, args=(8571,)).start()
 listen(8554, mutable=True)

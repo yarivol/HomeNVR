@@ -15,6 +15,7 @@
 
 #include "../camera/connection_sharing.hpp"
 #include "../db/database.hpp"
+#include "../recorder/packet_tap.hpp"
 
 class MotionDetector {
 public:
@@ -36,12 +37,15 @@ public:
     }
     // true — камера сейчас точно отдаёт поток (данные получает рекордер)
     void set_camera_alive(std::function<bool()> fn) { camera_alive_ = std::move(fn); }
-    // Камера не пускает третье подключение: движение ищется в готовом эфире.
+    // Камера не пускает третье подключение: движение ищется в готовом эфире, а если его
+    // нет или он сам идёт от рекордера, то прямо в пакетах рекордера.
+    // others — когда видео последний раз получал кто-то кроме детектора;
     // live — адрес плейлиста или пусто, если эфира сейчас быть не может
-    void set_sharing(ConnectionSharing* sharing, std::function<long long()> recorder_ms, UrlProvider live) {
+    void set_sharing(ConnectionSharing* sharing, std::function<long long()> others, UrlProvider live, PacketTap* tap) {
         sharing_ = sharing;
-        recorder_ms_ = std::move(recorder_ms);
+        others_ms_ = std::move(others);
         live_url_provider_ = std::move(live);
+        tap_ = tap;
     }
     // Когда пришёл последний кадр прямо от камеры (steady-часы, мс)
     long long last_camera_ms() const { return last_camera_ms_; }
@@ -56,7 +60,9 @@ public:
 
 private:
     void run();
-    bool detection_session(const std::string& url, bool from_live);
+    enum class Source { Camera, Live, Recorder };
+    // false — поток не открылся или оборвался
+    bool detection_session(Source source, const std::string& url);
     std::string url_from(const UrlProvider& provider);
     void interruptible_sleep(int seconds);
 
@@ -86,8 +92,10 @@ private:
     EventFn event_fn_;
     UrlProvider url_provider_, main_url_provider_, live_url_provider_;
     ConnectionSharing* sharing_ = nullptr;
-    std::function<long long()> recorder_ms_;
-    RefusalCounter refusals_;  // только поток run()
+    std::function<long long()> others_ms_;
+    PacketTap* tap_ = nullptr;
+    RefusalCounter refusals_;    // только поток run()
+    Miss miss_ = Miss::Refused;  // почему сорвалась последняя сессия; тоже
     std::atomic<long long> last_camera_ms_{0};
     std::atomic<double> lag_sec_{0};
     std::function<bool()> camera_alive_;

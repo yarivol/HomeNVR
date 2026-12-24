@@ -22,6 +22,8 @@ struct Result {
     std::optional<Stream> main, sub;
 };
 
+std::optional<Stream> resolve(OnvifClient& onvif, const OnvifProfile& profile);
+
 Result find_streams(const std::string& ip, int port, const std::string& user, const std::string& pass);
 
 // Записывает (или удаляет, если url пуст) RTSP-адрес профиля
@@ -29,6 +31,6 @@ void save_url(pqxx::work& w, const std::string& key_hex, bool is_sub, const std:
               int width = 0, int height = 0);
 
 // Сохраняет найденные потоки и сведения об устройстве
-void save(pqxx::work& w, const std::string& key_hex, const Result& r);
+void save(pqxx::work& w, const std::string& key_hex, const Result& r, bool keep_sub = false);
 
 }  // namespace discovery

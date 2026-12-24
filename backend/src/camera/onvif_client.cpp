@@ -218,7 +218,6 @@ bool OnvifClient::get_video_encoder_config(const std::string& profile_token, Vid
     std::string vec_token;
     for (const auto& p : profiles)
         if (p.token == profile_token) { vec_token = p.vec_token; break; }
-
     const std::string resp = request(media_url_,
         "<trt:GetVideoEncoderConfigurations xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\"/>");
     if (resp.empty()) return false;
@@ -226,7 +225,10 @@ bool OnvifClient::get_video_encoder_config(const std::string& profile_token, Vid
     pugi::xml_document doc;
     if (!doc.load_string(resp.c_str())) return false;
 
-    for (auto& cfg : find_all(doc, "Configurations")) {
+    // не все камеры говорят, какой кодировщик у профиля; угадывать можно, только если он один
+    const auto configs = find_all(doc, "Configurations");
+    if (vec_token.empty() && configs.size() != 1) return false;
+    for (const auto& cfg : configs) {
         if (!vec_token.empty() && vec_token != cfg.attribute("token").value()) continue;
 
         out.token    = cfg.attribute("token").value();

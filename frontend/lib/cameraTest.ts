@@ -4,6 +4,9 @@ export interface CameraTest {
   rtsp_sub?: { ok: boolean };
 }
 
+// Пустое поле значит обычный порт. Опечатку не прячем: про неё скажет сервер
+export const onvifPort = (text: string) => (text.trim() === "" ? 80 : Number(text));
+
 export const unplayableText = (codec: string) =>
   `Камера отдаёт видео в формате ${codec}, браузер его не показывает. Включите в настройках самой камеры H.264 или H.265.`;
 

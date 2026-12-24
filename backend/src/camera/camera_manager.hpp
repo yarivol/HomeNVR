@@ -7,6 +7,8 @@
 #include <string>
 #include <thread>
 
+#include "connection_sharing.hpp"
+
 enum class CameraState { Disconnected, Reconnecting, Connected };
 
 class CameraManager {
@@ -25,6 +27,8 @@ public:
     // true — рекордер прямо сейчас получает видео. Тогда отдельная проверка не
     // нужна: лишнее RTSP-подключение каждые 30 с дешёвые камеры не любят
     void set_alive_check(std::function<bool()> fn) { alive_ = std::move(fn); }
+    // Первым к камере подключается рекордер, проверка ему не мешает
+    void set_sharing(ConnectionSharing* sharing) { sharing_ = sharing; }
 
     void start();
     void stop();
@@ -43,10 +47,12 @@ private:
     std::string current_url();
     // просыпается раньше срока, если рекордер потерял или снова получил поток
     void interruptible_sleep(int seconds);
+    void let_recorder_first();
 
     EventFn event_fn_;
     UrlProvider url_provider_;
     std::function<bool()> alive_;
+    ConnectionSharing* sharing_ = nullptr;
 
     std::atomic<CameraState> state_{CameraState::Disconnected};
     std::atomic<bool> running_{false};

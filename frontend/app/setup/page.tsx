@@ -2,7 +2,7 @@
 
 // Мастер первого запуска (ТЗ §73.5):
 // шаг 1 — администратор, шаг 2 — камера (можно пропустить), шаг 3 — готово.
-import { cameraTestText, type CameraTest } from "@/lib/cameraTest";
+import { cameraTestText, onvifPort, type CameraTest } from "@/lib/cameraTest";
 import { apiJson } from "@/lib/api";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
@@ -41,7 +41,7 @@ export default function SetupPage() {
       setTestResult("");
     },
   });
-  const camera = { ...cam, ip: cam.ip.trim(), onvif_port: Number(cam.onvif_port) || 80 };
+  const camera = { ...cam, ip: cam.ip.trim(), onvif_port: onvifPort(cam.onvif_port) };
   const hasCamera = camera.ip !== "" || camera.rtsp_url !== "";
 
   async function test() {
@@ -91,6 +91,12 @@ export default function SetupPage() {
               e.preventDefault();
               if (password !== password2) {
                 setError("Пароли не совпадают");
+                return;
+              }
+              // иначе отказ пришёл бы только в самом конце, на шаге с камерой
+              const length = [...password].length;
+              if (length < 8 || length > 128) {
+                setError("Пароль должен быть от 8 до 128 символов");
                 return;
               }
               setError("");

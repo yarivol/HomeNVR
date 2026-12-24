@@ -92,7 +92,7 @@ void register_auth_routes(crow::SimpleApp& app, db::Database& db) {
         } catch (const std::exception&) {
             return json_error(400, "Некорректные данные");
         }
-        if (username.size() > 256 || password.size() > 128)
+        if (username.size() > 256 || password.size() > auth::kMaxPasswordBytes)
             return json_error(400, "Некорректные данные");
 
         // ищем пользователя

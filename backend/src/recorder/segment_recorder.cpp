@@ -18,6 +18,7 @@ namespace {
 constexpr int kReconnectSec = 10;
 // поток шёл дольше этого — обрыв случайный, переподключаемся сразу
 constexpr auto kStableSession = std::chrono::seconds(60);
+constexpr auto kWorkedSession = std::chrono::seconds(10);
 // таймауты RTSP-операций: подключение/установление и чтение кадра
 constexpr int kOpenTimeoutSec = 20;
 constexpr int kReadTimeoutSec = 30;
@@ -35,6 +36,7 @@ constexpr double kMaxJumpSec = 10;
 struct Input {
     AVFormatContext* ctx = nullptr;
     int video = -1, audio = -1;
+    Miss miss = Miss::Refused;
 
     ~Input() { avformat_close_input(&ctx); }
 
@@ -51,6 +53,7 @@ struct Input {
         const int rc = avformat_open_input(&ctx, url.c_str(), nullptr, &opts);
         av_dict_free(&opts);
         if (rc < 0) {
+            miss = miss_of(rc);
             spdlog::warn("recorder: cannot open stream");
             return false;
         }
@@ -226,24 +229,19 @@ bool SegmentRecorder::motion_now(int cooldown_sec) const {
     return ended > 0 && avx::Interrupt::now_ms() - ended < cooldown_sec * 1000LL;
 }
 
-void SegmentRecorder::interruptible_sleep(int seconds) {
-    for (int i = 0; i < seconds * 10 && running_ && !reload_requested_; ++i)
+bool SegmentRecorder::interruptible_sleep(int seconds) {
+    wake_ = false;
+    for (int i = 0; i < seconds * 10 && running_ && !reload_requested_; ++i) {
+        if (wake_) return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return false;
 }
 
 void SegmentRecorder::run() {
+    bool retried = false;
     while (running_) {
         reload_requested_ = false;
-
-        if (no_space_) {
-            if (!media::can_record(root_, true)) {
-                state_ = kError;
-                interruptible_sleep(5);
-                continue;
-            }
-            no_space_ = false;
-            spdlog::info("recorder: место на диске появилось, запись продолжается");
-        }
 
         const std::string url = current_url();
         if (url.empty()) {
@@ -262,22 +260,27 @@ void SegmentRecorder::run() {
         // сессия закончилась (любым путём) — файл и строка в БД закрываются здесь
         const bool was_recording = writer_.is_open();
         writer_.close();
-        tap_.close();
+        live_tap_.close();
+        motion_tap_.close();
         const bool connected = last_packet_ms_ != 0;
         last_packet_ms_ = 0;
+        if (sharing_ && connected) sharing_->recorder_lost(!ok && running_ && !reload_requested_);
         state_ = kStopped;
         if (was_recording) emit("recording.stopped");
 
         if (!ok && running_ && !reload_requested_) {
             state_ = kError;
             emit("recording.error");
-            if (no_space_) continue;
             if (sharing_ && !connected) {
-                if (refusals_.failed(others_ms_())) sharing_->refused("запись");
-                sharing_->recorder_failed();
+                if (miss_ != Miss::Broken && refusals_.failed(others_ms_())) sharing_->refused("запись");
+                sharing_->recorder_failed(miss_);
             }
-            const bool stable = std::chrono::steady_clock::now() - started > kStableSession;
-            interruptible_sleep(stable ? 1 : kReconnectSec);
+            const auto lasted = std::chrono::steady_clock::now() - started;
+            const bool stable = lasted > kStableSession;
+            if (connected && lasted > kWorkedSession) retried = false;
+            // первый повтор скорый: после перезапуска камера ещё держит прошлое подключение
+            const bool found = interruptible_sleep(stable ? 1 : retried ? kReconnectSec : 2);
+            retried = !stable && !found;
         }
     }
     state_ = kStopped;
@@ -286,7 +289,9 @@ void SegmentRecorder::run() {
 bool SegmentRecorder::record_session(const std::string& url, bool by_motion) {
     avx::Interrupt irq(&running_, &reload_requested_);
     Input in;
-    if (!in.open(url, irq)) return false;
+    const bool opened = in.open(url, irq);
+    miss_ = in.miss;
+    if (!opened) return false;
 
     {
         std::lock_guard lock(mutex_);
@@ -300,10 +305,26 @@ bool SegmentRecorder::record_session(const std::string& url, bool by_motion) {
     PacketHolder pkt;
     double last_video_sec = -1;
 
-    if (by_motion) {
+    // Диск не принимает видео. Камеру при этом читаем дальше: от этих же пакетов могут
+    // работать эфир и поиск движения
+    bool paused = no_space_;
+    long long retry_ms = 0;
+    const auto pause = [&](int retry_sec) {
+        const bool was_recording = writer_.is_open();
+        writer_.close();
+        prebuf.clear();
+        paused = true;
+        retry_ms = avx::Interrupt::now_ms() + retry_sec * 1000LL;
+        state_ = kError;
+        if (was_recording) emit("recording.stopped");
+        emit("recording.error");
+    };
+
+    if (by_motion && !paused) {
         state_ = kArmed;
         spdlog::info("motion recording armed (pre-buffer {}s)", pre_buffer_sec);
     }
+    if (paused) state_ = kError;
 
     // Кадры обязаны приходить: молчание камеры — это обрыв. Звук не в счёт, иначе
     // камера с зависшим видео считалась бы живой
@@ -316,7 +337,8 @@ bool SegmentRecorder::record_session(const std::string& url, bool by_motion) {
             return false;
         }
 
-        tap_.push(in.ctx, in.video, in.audio, pkt.p);
+        live_tap_.push(in.ctx, in.video, in.audio, pkt.p);
+        motion_tap_.push(in.ctx, in.video, in.audio, pkt.p);
         const int si = pkt.p->stream_index;
         const bool is_video = si == in.video;
         if (!is_video && si != in.audio) continue;
@@ -349,6 +371,16 @@ bool SegmentRecorder::record_session(const std::string& url, bool by_motion) {
             continue;
         }
 
+        if (paused) {
+            const long long now = avx::Interrupt::now_ms();
+            if (!key || now < retry_ms) continue;
+            retry_ms = now + 5000;
+            if (!media::can_record(root_, true)) continue;
+            paused = false;
+            if (no_space_.exchange(false)) spdlog::info("recorder: место на диске появилось, запись продолжается");
+            if (by_motion) state_ = kArmed;
+        }
+
         // Начатый файл дописываем до опорного кадра: с него же начнётся буфер. Закрой мы файл
         // раньше, до этого кадра (у H.264+ до 20 с) новое движение было бы не с чего писать
         const bool finish_gop = writer_.is_open() && !key;
@@ -367,7 +399,8 @@ bool SegmentRecorder::record_session(const std::string& url, bool by_motion) {
         if (key && !media::can_record(root_)) {
             no_space_ = true;
             spdlog::error("recorder: на диске кончилось место, запись остановлена");
-            return false;
+            pause(5);
+            continue;
         }
 
         const double lead = prebuf.span_sec();
@@ -382,14 +415,21 @@ bool SegmentRecorder::record_session(const std::string& url, bool by_motion) {
         if (!writer_.is_open() || rotate) {
             if (!can_open) continue;
             const bool first = state_ != kRunning;
-            if (!writer_.open(in.ctx, in.video, in.audio, lead)) return false;
+            if (!writer_.open(in.ctx, in.video, in.audio, lead)) {
+                if (!writer_.disk_failed()) return false;
+                pause(kReconnectSec);
+                continue;
+            }
             if (first) {
                 state_ = kRunning;
                 emit("recording.started");
             }
             prebuf.drain([&](const AVPacket* p) { writer_.write(p); });
         }
-        if (!writer_.write(pkt.p)) return false;
+        if (!writer_.write(pkt.p)) {
+            if (!writer_.disk_failed()) return false;
+            pause(kReconnectSec);
+        }
     }
     return true;
 }

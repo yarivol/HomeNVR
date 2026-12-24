@@ -25,7 +25,7 @@ namespace {
 // ---------- Валидация значений настроек (H3 аудита) ----------
 // Раньше значения не проверялись: segment_duration_sec=0 → сегмент на каждом
 // кейфрейме + DB-флуд; max_storage_usage<=0 → очистка стирала весь архив.
-enum class SettingKind { Number, Bool, Mode, Zones };
+enum class SettingKind { Number, Integer, Bool, Mode, Zones };
 
 struct SettingRule {
     SettingKind kind;
@@ -36,15 +36,15 @@ struct SettingRule {
 
 const std::unordered_map<std::string, SettingRule> kSettingsRules = {
     {"recording_mode",       {SettingKind::Mode}},
-    {"segment_duration_sec", {SettingKind::Number, 60, 3600, "Длительность одного файла, сек"}},
-    {"pre_buffer_sec",       {SettingKind::Number, 0, 60, "Запас до начала движения, сек"}},
+    {"segment_duration_sec", {SettingKind::Integer, 60, 3600, "Длительность одного файла, сек"}},
+    {"pre_buffer_sec",       {SettingKind::Integer, 0, 60, "Запас до начала движения, сек"}},
     {"max_storage_usage",    {SettingKind::Number, 0.5, 0.95, "Максимальное заполнение диска, %", true}},
     {"min_free_space",       {SettingKind::Number, 0.05, 0.5, "Минимальный свободный объём, %", true}},
     {"overwrite_enabled",    {SettingKind::Bool}},
     {"motion_enabled",       {SettingKind::Bool}},
     {"motion_sensitivity",   {SettingKind::Number, 0.0, 1.0, "Чувствительность, %", true}},
-    {"motion_min_event_sec", {SettingKind::Number, 1, 300, "Минимальная длительность события, сек"}},
-    {"motion_cooldown_sec",  {SettingKind::Number, 0, 600, "Пауза между событиями, сек"}},
+    {"motion_min_event_sec", {SettingKind::Integer, 1, 300, "Минимальная длительность события, сек"}},
+    {"motion_cooldown_sec",  {SettingKind::Integer, 0, 600, "Пауза между событиями, сек"}},
     {"motion_zones_detect",  {SettingKind::Zones}},
     {"motion_zones_ignore",  {SettingKind::Zones}},
 };
@@ -58,8 +58,11 @@ std::string validate_setting(const std::string& key, const crow::json::rvalue& v
     // чтение с проверкой типа: .d()/.b()/.s() бросают при несоответствии
     try {
         switch (rule.kind) {
+            case SettingKind::Integer:
             case SettingKind::Number: {
                 const double x = v.d();
+                if (rule.kind == SettingKind::Integer && std::trunc(x) != x)
+                    return std::string(rule.title) + ": укажите целое число";
                 if (!std::isfinite(x) || x < rule.min || x > rule.max) {
                     const auto shown = [&](double limit) {
                         return std::to_string(std::lround(rule.percent ? limit * 100 : limit));
@@ -121,6 +124,8 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetecto
                 }
                 return crow::response(200, res);
             });
+        } catch (const pqxx::broken_connection&) {
+            throw;
         } catch (const std::exception& e) {
             spdlog::error("GET /api/admin/settings failed: {}", e.what());
             return json_error(500, "Внутренняя ошибка сервера");
@@ -177,6 +182,8 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetecto
                     }
                 });
                 if (!changed.empty()) spdlog::info("admin: настройки изменены: {}", changed);
+            } catch (const pqxx::broken_connection&) {
+                throw;
             } catch (const std::exception& e) {
                 spdlog::error("PATCH /api/admin/settings failed: {}", e.what());
                 return json_error(500, "Внутренняя ошибка сервера");
@@ -197,8 +204,8 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetecto
         try {
             return db.tx([](pqxx::work& w) {
                 const auto r = w.exec(
-                    "SELECT u.id, u.username, r.name AS role, u.enabled, u.created_at::text "
-                    "FROM users u JOIN roles r ON r.id = u.role_id ORDER BY u.id");
+                    "SELECT u.id, u.username, r.name AS role, u.enabled, " + iso("created_at") +
+                    " FROM users u JOIN roles r ON r.id = u.role_id ORDER BY u.id");
                 std::vector<crow::json::wvalue> list;
                 for (const auto& row : r) {
                     crow::json::wvalue u;
@@ -213,6 +220,8 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetecto
                 res["users"] = std::move(list);
                 return crow::response(200, res);
             });
+        } catch (const pqxx::broken_connection&) {
+            throw;
         } catch (const std::exception& e) {
             spdlog::error("GET /api/admin/users failed: {}", e.what());
             return json_error(500, "Внутренняя ошибка сервера");
@@ -309,7 +318,8 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetecto
                 return json_error(400, "Некорректная роль");
 
             try {
-                db.tx([&](pqxx::work& w) {
+                const bool found = db.tx([&](pqxx::work& w) {
+                    if (w.exec_params("SELECT 1 FROM users WHERE id=$1 FOR UPDATE", id).empty()) return false;
                     if (v_password.has_value()) {
                         w.exec_params("UPDATE users SET password_hash=$1, updated_at=now() WHERE id=$2",
                                       new_hash, id);
@@ -325,7 +335,11 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetecto
                         w.exec_params(
                             "UPDATE users SET role_id=(SELECT id FROM roles WHERE name=$1), "
                             "updated_at=now() WHERE id=$2", *v_role, id);
+                    return true;
                 });
+                if (!found) return json_error(404, "Пользователь не найден");
+            } catch (const pqxx::broken_connection&) {
+                throw;
             } catch (const std::exception& e) {
                 spdlog::error("PATCH /api/admin/users failed: {}", e.what());
                 return json_error(500, "Внутренняя ошибка сервера");
@@ -343,9 +357,10 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetecto
             if (!admin) return json_error(403, "Требуются права администратора");
             if (admin->id == id) return json_error(400, "Нельзя удалить самого себя");
 
-            db.tx([&](pqxx::work& w) {
-                w.exec_params("DELETE FROM users WHERE id=$1", id);
+            const bool deleted = db.tx([&](pqxx::work& w) {
+                return w.exec_params("DELETE FROM users WHERE id=$1", id).affected_rows() != 0;
             });
+            if (!deleted) return json_error(404, "Пользователь не найден");
             spdlog::info("user id={} deleted", id);
 
             crow::json::wvalue res;

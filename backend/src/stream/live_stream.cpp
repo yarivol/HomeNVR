@@ -154,6 +154,7 @@ double LiveStream::run_ffmpeg(const std::string& url, rtsp::Audio audio, bool he
         args.emplace_back(a);
     args.insert(args.end(), {"-start_number", std::to_string(number), live_path_ + "/index.m3u8"});
 
+    produced_ = false;
     const auto started = std::chrono::steady_clock::now();
     const int feed = from_camera ? -1 : recorder_.tap->open(with_audio);
     const pid_t pid = proc::spawn(args, fds[1], feed);
@@ -187,6 +188,7 @@ double LiveStream::run_ffmpeg(const std::string& url, rtsp::Audio audio, bool he
         if (!ec && written != seen) {
             seen = written;
             changed = now;
+            produced_ = true;
             if (from_camera) last_camera_ms_ = avx::Interrupt::now_ms();
             const Playlist list = read_playlist(playlist);
             if (list.longest > kMaxSegmentSec) {
@@ -227,7 +229,8 @@ double LiveStream::run_ffmpeg(const std::string& url, rtsp::Audio audio, bool he
 }
 
 bool LiveStream::pick_source(std::string& url, std::string& codec, rtsp::Audio& audio) {
-    bool seen = rtsp::probe(url, 10, &running_, &codec, nullptr, &audio);
+    int error = 0;
+    bool seen = rtsp::probe(url, 10, &running_, &codec, nullptr, &audio, &error);
     if (seen) sub_fails_ = 0;
     else if (camera_alive_ && camera_alive_()) ++sub_fails_;
 
@@ -236,15 +239,18 @@ bool LiveStream::pick_source(std::string& url, std::string& codec, rtsp::Audio& 
         if (!main.empty() && main != url) {
             spdlog::warn("live: суб-поток {}, показываем основной", seen ? "в формате " + codec : "не открывается");
             url = main;
-            seen = rtsp::probe(url, 10, &running_, &codec, nullptr, &audio);
+            seen = rtsp::probe(url, 10, &running_, &codec, nullptr, &audio, &error);
         }
     }
     if (!seen) {
-        if (sharing_ && refusals_.failed(recorder_.last_packet_ms())) sharing_->refused("эфир");
+        if (miss_of(error) != Miss::Broken) count_refusal();
         return false;
     }
-    refusals_.clear();
     return playable(codec);
+}
+
+void LiveStream::count_refusal() {
+    if (sharing_ && refusals_.failed(recorder_.others_ms())) sharing_->refused("эфир");
 }
 
 bool LiveStream::pick_recorder(std::string& codec, rtsp::Audio& audio) {
@@ -282,9 +288,13 @@ void LiveStream::run() {
         }
 
         clean_output();
+        const bool shared = sharing_ && sharing_->level() == ConnectionSharing::kLiveFromRecorder;
+        if (!shared && sharing_ && sharing_->recorder_first()) {
+            interruptible_sleep(1);
+            continue;
+        }
         std::string codec;
         auto audio = rtsp::Audio::None;
-        const bool shared = sharing_ && sharing_->level() == ConnectionSharing::kLiveFromRecorder;
         if (shared) url.clear();
         if (!(shared ? pick_recorder(codec, audio) : pick_source(url, codec, audio))) {
             interruptible_sleep(shared ? 1 : 5);
@@ -297,6 +307,10 @@ void LiveStream::run() {
         const double alive_sec = run_ffmpeg(url, audio, codec == "hevc");
         clean_output();
         if (!running_ || reload_requested_) continue;
+
+        // проверка прошла, а ffmpeg следом не пустили: камера ещё держит место за проверкой
+        if (produced_) refusals_.clear();
+        else if (!shared) count_refusal();
 
         if (audio_lost_ != was_lost) continue;  // сами перезапускаем: со звуком или без
 

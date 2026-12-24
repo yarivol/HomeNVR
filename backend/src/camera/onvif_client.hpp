@@ -50,7 +50,7 @@ public:
     OnvifClient(std::string ip, int port, std::string username, std::string password);
 
     bool get_device_information(OnvifDeviceInfo& out);
-    // от самого крупного кадра к самому мелкому: front() — основной поток
+    // от самого крупного кадра к самому мелкому, включая профили без адреса
     bool get_profiles(std::vector<OnvifProfile>& out);
     bool get_stream_uri(const std::string& profile_token, std::string& out_uri);
 

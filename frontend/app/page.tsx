@@ -41,6 +41,7 @@ export default function HomePage() {
   const [archiveMissing, setArchiveMissing] = useState(false);
   const [diskFull, setDiskFull] = useState(false);
   const [diskFailed, setDiskFailed] = useState(false);
+  const [logoutError, setLogoutError] = useState("");
   const [eventsLoaded, setEventsLoaded] = useState(cachedEvents.length > 0);
   // анимация появления — только при самом первом заходе, не при возвратах
   const [animate] = useState(!firstMountDone);
@@ -116,7 +117,14 @@ export default function HomePage() {
   if (loading || !user) return <PageSkeleton offline={offline} />;
 
   async function logout() {
-    await apiJson("/api/auth/logout", { method: "POST" }).catch(() => {});
+    setLogoutError("");
+    try {
+      await apiJson("/api/auth/logout", { method: "POST" });
+    } catch (e) {
+      // вход остался в силе, и делать вид, что человек вышел, нельзя
+      setLogoutError(`Выйти не получилось. ${e instanceof Error ? e.message : ""}`);
+      return;
+    }
     clearAuthCache();
     cachedCamera = null;
     cachedEvents = [];
@@ -141,6 +149,7 @@ export default function HomePage() {
           Выйти
         </button>
       </header>
+      {logoutError && <p role="alert" className="text-sm text-red-600">{logoutError}</p>}
 
       {status ? (
         <p className={`flex items-center gap-2 text-sm ${TEXT_COLOR[status.color]}`}>

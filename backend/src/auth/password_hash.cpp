@@ -3,6 +3,7 @@
 #include <argon2.h>
 #include <openssl/rand.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
@@ -20,9 +21,12 @@ constexpr size_t kEncodedLen        = 256;
 }  // namespace
 
 std::string hash_password(const std::string& password) {
-    if (password.size() < 8)
+    const auto length = std::count_if(password.begin(), password.end(), [](unsigned char c) {
+        return (c & 0xC0) != 0x80;
+    });
+    if (length < 8)
         throw std::invalid_argument("Пароль слишком короткий (минимум 8 символов)");
-    if (password.size() > 128)
+    if (length > 128 || password.size() > kMaxPasswordBytes)
         throw std::invalid_argument("Пароль слишком длинный (максимум 128 символов)");
 
     unsigned char salt[kSaltLen];
@@ -42,7 +46,7 @@ std::string hash_password(const std::string& password) {
 }
 
 bool verify_password(const std::string& encoded_hash, const std::string& password) {
-    if (password.empty() || password.size() > 128) return false;
+    if (password.empty() || password.size() > kMaxPasswordBytes) return false;
     return argon2id_verify(encoded_hash.c_str(), password.data(), password.size()) == ARGON2_OK;
 }
 

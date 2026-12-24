@@ -21,7 +21,7 @@ constexpr auto kAudioWait = std::chrono::seconds(3);
 
 // URL содержит credentials — никогда не логируем его (ТЗ §58)
 bool probe(const std::string& url, int timeout_sec, const std::atomic<bool>* keep_running,
-           std::string* codec, bool* rejected, Audio* audio) {
+           std::string* codec, bool* rejected, Audio* audio, int* error) {
     AVFormatContext* fmt = avformat_alloc_context();
     if (!fmt) return false;
 
@@ -41,6 +41,7 @@ bool probe(const std::string& url, int timeout_sec, const std::atomic<bool>* kee
     const int rc = avformat_open_input(&fmt, url.c_str(), nullptr, &opts);
     const bool denied = rc == AVERROR_HTTP_UNAUTHORIZED || rc == AVERROR_HTTP_FORBIDDEN;
     if (rejected) *rejected = denied;
+    if (error) *error = rc;
     if (rc == 0) {
         if (avformat_find_stream_info(fmt, nullptr) >= 0) {
             AVPacket* pkt = av_packet_alloc();
