@@ -67,6 +67,8 @@ until_ok 60 docker exec homenvr-test-camera ffprobe -v error -rtsp_transport tcp
 
 echo "=== мастер настройки: адрес, логин и пароль, потоки ищутся сами"
 CAM='"ip":"onvif","onvif_port":8899,"username":"cam","password":"p@ss#1&x"'
+check "неверный пароль камеры не выдаётся за молчание" grep -q '"rejected":true' \
+  <(api -X POST $BASE/api/camera/test -d "{${CAM/p@ss/wrong}}")
 check "проверка камеры до первого входа" grep -q '"streams_found":true' <(api -X POST $BASE/api/camera/test -d "{$CAM}")
 check "камера найдена через ONVIF" grep -q '"camera_found":true' \
   <(api -X POST $BASE/api/setup -d "{\"username\":\"admin\",\"password\":\"password1\",\"camera\":{\"name\":\"Двор\",$CAM}}")

@@ -17,29 +17,31 @@
 
 namespace {
 
-// Ищет первый узел с данным local-name (игнорируя namespace-префикс)
+bool is_named(pugi::xml_node node, const char* local_name) {
+    const char* name = node.name();
+    const char* colon = std::strchr(name, ':');
+    return std::strcmp(colon ? colon + 1 : name, local_name) == 0;
+}
+
+// Ищет первый узел с данным local-name (игнорируя namespace-префикс). Обход
+// средствами pugixml, без рекурсии: ответ приходит из сети, и на глубокой
+// вложенности рекурсия переполнила бы стек
 pugi::xml_node find_node(pugi::xml_node root, const char* local_name) {
-    for (pugi::xml_node node : root.children()) {
-        const char* name = node.name();
-        const char* colon = std::strchr(name, ':');
-        const char* local = colon ? colon + 1 : name;
-        if (std::strcmp(local, local_name) == 0) return node;
-        if (auto found = find_node(node, local_name)) return found;
-    }
-    return {};
+    return root.find_node([&](pugi::xml_node n) { return is_named(n, local_name); });
 }
 
 std::vector<pugi::xml_node> find_all(pugi::xml_node root, const char* local_name) {
-    std::vector<pugi::xml_node> out;
-    for (pugi::xml_node node : root.children()) {
-        const char* name = node.name();
-        const char* colon = std::strchr(name, ':');
-        const char* local = colon ? colon + 1 : name;
-        if (std::strcmp(local, local_name) == 0) out.push_back(node);
-        auto nested = find_all(node, local_name);
-        out.insert(out.end(), nested.begin(), nested.end());
-    }
-    return out;
+    struct Walker : pugi::xml_tree_walker {
+        const char* name = nullptr;
+        std::vector<pugi::xml_node> found;
+        bool for_each(pugi::xml_node& n) override {
+            if (is_named(n, name)) found.push_back(n);
+            return true;
+        }
+    } walker;
+    walker.name = local_name;
+    root.traverse(walker);
+    return std::move(walker.found);
 }
 
 std::string node_text(pugi::xml_node root, const char* local_name) {
@@ -47,11 +49,42 @@ std::string node_text(pugi::xml_node root, const char* local_name) {
     return node ? node.text().get() : "";
 }
 
+// Адреса некоторые камеры окружают пробелами и переводами строк
+std::string node_url(pugi::xml_node root, const char* local_name) {
+    const std::string s = node_text(root, local_name);
+    const auto from = s.find_first_not_of(" \t\r\n");
+    return from == std::string::npos ? "" : s.substr(from, s.find_first_of(" \t\r\n", from) - from);
+}
+
+// Названия дешёвые камеры отдают и не в UTF-8, а база и JSON другого не примут:
+// непонятные байты заменяем на '?'
+std::string node_title(pugi::xml_node root, const char* local_name) {
+    std::string s = node_text(root, local_name);
+    for (size_t i = 0; i < s.size();) {
+        const auto c = static_cast<unsigned char>(s[i]);
+        const size_t len = c < 0x80 ? 1 : c >= 0xC2 && c < 0xE0 ? 2 : c >= 0xE0 && c < 0xF0 ? 3 : c >= 0xF0 && c < 0xF5 ? 4 : 0;
+        bool ok = len > 0 && i + len <= s.size();
+        for (size_t k = 1; ok && k < len; ++k) ok = (static_cast<unsigned char>(s[i + k]) & 0xC0) == 0x80;
+        if (ok && len > 2) {  // лишняя длина, суррогаты и всё, что больше U+10FFFF
+            const auto next = static_cast<unsigned char>(s[i + 1]);
+            ok = !(c == 0xE0 && next < 0xA0) && !(c == 0xED && next >= 0xA0) && !(c == 0xF0 && next < 0x90) &&
+                 !(c == 0xF4 && next >= 0x90);
+        }
+        if (!ok) s[i] = '?';
+        i += ok ? len : 1;
+    }
+    return s;
+}
+
 constexpr const char* kMediaNs = "http://www.onvif.org/ver10/media/wsdl";
 constexpr const char* kGetProfiles = "<trt:GetProfiles xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\"/>";
 
+// Самые длинные ответы (профили, варианты настроек) занимают десятки килобайт
+constexpr size_t kMaxResponse = 4 * 1024 * 1024;
+
 size_t curl_write(char* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* out = static_cast<std::string*>(userdata);
+    if (out->size() + size * nmemb > kMaxResponse) return 0;  // curl прервёт приём
     out->append(ptr, size * nmemb);
     return size * nmemb;
 }
@@ -116,10 +149,10 @@ bool OnvifClient::get_device_information(OnvifDeviceInfo& out) {
     pugi::xml_document doc;
     if (!doc.load_string(resp.c_str())) return false;
 
-    out.manufacturer = node_text(doc, "Manufacturer");
-    out.model        = node_text(doc, "Model");
-    out.firmware     = node_text(doc, "FirmwareVersion");
-    out.serial       = node_text(doc, "SerialNumber");
+    out.manufacturer = node_title(doc, "Manufacturer");
+    out.model        = node_title(doc, "Model");
+    out.firmware     = node_title(doc, "FirmwareVersion");
+    out.serial       = node_title(doc, "SerialNumber");
     spdlog::info("onvif device: {} {}", out.manufacturer, out.model);
     return !out.manufacturer.empty() || !out.model.empty();
 }
@@ -135,7 +168,7 @@ bool OnvifClient::get_profiles(std::vector<OnvifProfile>& out) {
 
     for (auto& profile : find_all(doc, "Profiles")) {
         OnvifProfile p;
-        p.name  = node_text(profile, "Name");
+        p.name  = node_title(profile, "Name");
         p.token = profile.attribute("token").value();
         if (auto vec = find_node(profile, "VideoEncoderConfiguration")) {
             p.vec_token = vec.attribute("token").value();
@@ -172,7 +205,7 @@ bool OnvifClient::get_stream_uri(const std::string& profile_token, std::string& 
     pugi::xml_document doc;
     if (!doc.load_string(resp.c_str())) return false;
 
-    out_uri = pick_stream_url(node_text(doc, "Uri"));
+    out_uri = pick_stream_url(node_url(doc, "Uri"));
     return !out_uri.empty();
 }
 
@@ -254,6 +287,8 @@ bool OnvifClient::get_video_encoder_options(const std::string& profile_token,
     // во втором блоке с тем же именем, внутри Extension
     std::vector<pugi::xml_node> sections;
     if (!encoding.empty()) sections = find_all(doc, encoding.c_str());
+    // для H.265 в этой версии ONVIF раздела нет, ближе всего к нему H.264
+    if (sections.empty()) sections = find_all(doc, "H264");
     if (sections.empty()) sections.push_back(doc);
 
     // поддерживаемые разрешения
@@ -318,8 +353,8 @@ bool OnvifClient::set_video_encoder_config(const VideoEncoderConfig& cfg) {
     const std::string resp = request(media_url_, body);
     if (resp.empty()) return false;
 
-    // SOAP fault = камера отклонила изменение
-    if (resp.find("Fault") != std::string::npos) {
+    // SOAP fault или вовсе не ответ на запрос = камера отклонила изменение
+    if (resp.find("SetVideoEncoderConfigurationResponse") == std::string::npos) {
         spdlog::warn("onvif set video config rejected by camera");
         return false;
     }
@@ -337,7 +372,9 @@ bool OnvifClient::resolve_media_url() {
     pugi::xml_document doc;
     if (!doc.load_string(resp.c_str())) return false;
 
-    media_url_ = node_text(doc, "XAddr");
+    // просим только Media, но часть камер отдаёт весь список, и первый адрес в нём чужой
+    const auto media = find_node(doc, "Media");
+    media_url_ = node_url(media ? media : doc, "XAddr");
     if (media_url_.empty()) {
         // запасной вариант для камер, не отдающих capabilities
         media_url_ = "http://" + ip_ + ":" + std::to_string(port_) + "/onvif/media_service";
@@ -374,17 +411,17 @@ std::string OnvifClient::pick_stream_url(const std::string& reported) const {
 void OnvifClient::sync_clock() {
     if (clock_synced_) return;
     clock_synced_ = true;
-    const std::string resp = send(device_url_,
+    const auto resp = send(device_url_,
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
         "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"><s:Body>"
         "<tds:GetSystemDateAndTime xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\"/>"
         "</s:Body></s:Envelope>");
-    if (resp.empty()) {
+    if (!resp) {
         reachable_ = false;
         return;
     }
     pugi::xml_document doc;
-    if (!doc.load_string(resp.c_str())) return;
+    if (!doc.load_string(resp->c_str())) return;
     const auto utc = find_node(doc, "UTCDateTime");
     if (!utc) return;
     auto num = [&](const char* name) { return find_node(utc, name).text().as_int(); };
@@ -447,12 +484,12 @@ std::string OnvifClient::request(const std::string& url, const std::string& body
     sync_clock();
     // камера не ответила даже на запрос времени — не ждём таймаут на каждом вызове
     if (!reachable_) return "";
-    return send(url, build_envelope(body));
+    return send(url, build_envelope(body)).value_or("");
 }
 
-std::string OnvifClient::send(const std::string& url, const std::string& envelope) {
+std::optional<std::string> OnvifClient::send(const std::string& url, const std::string& envelope) {
     CURL* curl = curl_easy_init();
-    if (!curl) return "";
+    if (!curl) return std::nullopt;
     std::string response;
 
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
@@ -479,7 +516,9 @@ std::string OnvifClient::send(const std::string& url, const std::string& envelop
         curl_easy_setopt(curl, CURLOPT_USERNAME, username_.c_str());
         curl_easy_setopt(curl, CURLOPT_PASSWORD, password_.c_str());
         rc = curl_easy_perform(curl);
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     }
+    if (rc == CURLE_OK && (status == 401 || response.find("NotAuthorized") != std::string::npos)) rejected_ = true;
     if (rc != CURLE_OK) {
         spdlog::warn("onvif request failed: {}", curl_easy_strerror(rc));
         response.clear();
@@ -487,5 +526,7 @@ std::string OnvifClient::send(const std::string& url, const std::string& envelop
 
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
+    if (rc == CURLE_COULDNT_RESOLVE_HOST || rc == CURLE_COULDNT_CONNECT || rc == CURLE_OPERATION_TIMEDOUT)
+        return std::nullopt;
     return response;
 }

@@ -1,5 +1,5 @@
 export interface CameraTest {
-  onvif?: { ok: boolean; manufacturer?: string; model?: string; streams_found?: boolean };
+  onvif?: { ok: boolean; manufacturer?: string; model?: string; rejected?: boolean; streams_found?: boolean };
   rtsp?: { ok: boolean; rejected?: boolean; unplayable_codec?: string };
   rtsp_sub?: { ok: boolean };
 }
@@ -7,17 +7,24 @@ export interface CameraTest {
 export const unplayableText = (codec: string) =>
   `Камера отдаёт видео в формате ${codec}, браузер его не показывает. Включите в настройках самой камеры H.264 или H.265.`;
 
+const rejectedText =
+  "Логин или пароль не подходит. Если он верный, подождите полчаса: после нескольких ошибок камера могла заблокировать вход.";
+
 // Результат проверки камеры человеческим языком
 export function cameraTestText(r: CameraTest): string {
   const device = [r.onvif?.manufacturer, r.onvif?.model].filter(Boolean).join(" ");
   const onvif = r.onvif?.ok
     ? `Камера отвечает${device ? ` (${device})` : ""}.`
-    : "По ONVIF камера не отвечает: проверьте адрес, порт, логин и пароль.";
+    : r.onvif?.rejected
+      ? "Камера отвечает."
+      : "По ONVIF камера не отвечает: проверьте адрес, порт, логин и пароль.";
   const video = !r.rtsp
-    ? "Адрес видеопотока не найден, укажите RTSP URL вручную."
+    ? r.onvif?.rejected
+      ? rejectedText
+      : "Адрес видеопотока не найден, укажите RTSP URL вручную."
     : !r.rtsp.ok
       ? r.rtsp.rejected
-        ? "Логин или пароль не подходит. Если он верный, подождите полчаса: после нескольких ошибок камера могла заблокировать вход."
+        ? rejectedText
         : "Видеопоток не открывается."
       : r.rtsp.unplayable_codec
         ? unplayableText(r.rtsp.unplayable_codec)

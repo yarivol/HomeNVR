@@ -16,6 +16,7 @@ struct Stream {
 
 struct Result {
     bool onvif = false;
+    bool rejected = false;  // потоков нет, потому что не подошёл логин или пароль
     OnvifDeviceInfo device;
     std::vector<OnvifProfile> profiles;
     std::optional<Stream> main, sub;

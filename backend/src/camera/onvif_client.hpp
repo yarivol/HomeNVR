@@ -1,6 +1,7 @@
 #pragma once
 // Минимальный ONVIF-клиент (ТЗ §27): device info, профили, RTSP URI.
 // Реализован ровно то, что нужно системе — полный ONVIF не цель.
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -60,11 +61,14 @@ public:
                                    const std::string& encoding, VideoEncoderOptions& out);
     bool set_video_encoder_config(const VideoEncoderConfig& cfg);
 
+    // хотя бы один запрос отклонён из-за логина или пароля
+    bool rejected() const { return rejected_; }
+
 private:
     // SOAP-запрос с WS-Security UsernameToken (PasswordDigest)
     std::string request(const std::string& url, const std::string& body);
-    // HTTP POST готового конверта
-    std::string send(const std::string& url, const std::string& envelope);
+    // HTTP POST готового конверта; nullopt — камера не на связи
+    std::optional<std::string> send(const std::string& url, const std::string& envelope);
     void sync_clock();
     // Камера может сообщать о себе адрес, по которому её не достать (сменился IP,
     // проброшен порт). Хост из настроек точно рабочий, поэтому он пробуется первым
@@ -83,4 +87,5 @@ private:
     long long clock_offset_ = 0;  // часы камеры минус наши, сек
     bool clock_synced_ = false;
     bool reachable_ = true;
+    bool rejected_ = false;
 };

@@ -259,6 +259,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
             // 1. ONVIF: сведения об устройстве, профили, адреса потоков
             const auto found = discovery::find_streams(c.ip, c.port, c.user, c.pass);
             res["onvif"]["ok"] = found.onvif;
+            res["onvif"]["rejected"] = found.rejected;
             if (found.onvif) {
                 res["onvif"]["manufacturer"] = found.device.manufacturer;
                 res["onvif"]["model"] = found.device.model;
@@ -315,6 +316,9 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
             if (c.port < 1 || c.port > 65535) return json_error(400, "Порт должен быть 1–65535");
 
             const auto found = discovery::find_streams(c.ip, c.port, c.user, c.pass);
+            if (found.rejected)
+                return json_error(400, "Камера не принимает логин или пароль. Если он верный, подождите полчаса: "
+                                       "после нескольких ошибок камера могла заблокировать вход");
             if (!found.onvif)
                 return json_error(400, "Камера не отвечает по ONVIF. Проверьте IP, порт, логин и пароль");
             if (!found.main)
@@ -368,7 +372,8 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
         VideoEncoderConfig cfg;
         if (!onvif.get_profiles(profiles)) {
             res["onvif"] = false;
-            res["error"] = "Камера не отвечает по ONVIF — удалённая настройка видео недоступна";
+            res["error"] = onvif.rejected() ? "Камера не принимает логин или пароль, проверьте их на вкладке «Камера»"
+                                            : "Камера не отвечает по ONVIF, удалённая настройка видео недоступна";
             return crow::response(200, res);
         }
         if (!onvif.get_video_encoder_config(profiles.front().token, cfg)) {

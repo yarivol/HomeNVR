@@ -1,16 +1,20 @@
 // Модульные тесты без внешних зависимостей: чистая логика, которую сложно
 // проверить через API. Сборка: cmake -DHOMENVR_TESTS=ON, запуск: unit-tests
+#include <arpa/inet.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <opencv2/imgproc.hpp>
 #include <string>
 #include <thread>
 
 #include "../src/api/common.hpp"
+#include "../src/camera/discovery.hpp"
 #include "../src/camera/onvif_client.hpp"
 #include "../src/camera/rtsp_url.hpp"
 #include "../src/common/crypto.hpp"
@@ -216,6 +220,154 @@ void test_onvif_profiles() {
     CHECK(order({}).empty());
 }
 
+// Камера по HTTP: отвечает тем, что вернёт handler. Нужна, чтобы проверить клиент
+// на ответах, которые дают камеры разных производителей
+class FakeCamera {
+public:
+    struct Request { std::string path, headers, body; };
+    struct Reply { int status; std::string body, headers; };
+    using Handler = std::function<Reply(const Request&, const std::string& base)>;
+
+    explicit FakeCamera(Handler h) : handler_(std::move(h)), fd_(socket(AF_INET, SOCK_STREAM, 0)) {
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof(a);
+        if (bind(fd_, reinterpret_cast<sockaddr*>(&a), len) || listen(fd_, 16) ||
+            getsockname(fd_, reinterpret_cast<sockaddr*>(&a), &len)) std::abort();
+        port = ntohs(a.sin_port);
+        thread_ = std::thread([this] {
+            for (int c; (c = accept(fd_, nullptr, nullptr)) >= 0; close(c)) serve(c);
+        });
+    }
+    ~FakeCamera() {
+        shutdown(fd_, SHUT_RDWR);
+        thread_.join();
+        close(fd_);
+    }
+    int port = 0;
+
+private:
+    void serve(int c) {
+        std::string in;
+        char buf[4096];
+        size_t head = std::string::npos, need = 0;
+        while (head == std::string::npos || in.size() < head + 4 + need) {
+            const auto n = recv(c, buf, sizeof(buf), 0);
+            if (n <= 0) return;
+            in.append(buf, static_cast<size_t>(n));
+            if (head == std::string::npos && (head = in.find("\r\n\r\n")) != std::string::npos)
+                if (const auto p = in.find("Content-Length: "); p < head) need = std::stoul(in.substr(p + 16));
+        }
+        const auto path = in.find(' ') + 1;
+        const Reply r = handler_({in.substr(path, in.find(' ', path) - path), in.substr(0, head), in.substr(head + 4)},
+                                 "http://127.0.0.1:" + std::to_string(port));
+        const std::string out = "HTTP/1.1 " + std::to_string(r.status) + " X\r\nConnection: close\r\nContent-Length: " +
+                                std::to_string(r.body.size()) + "\r\n" + r.headers + "\r\n" + r.body;
+        for (size_t sent = 0; sent < out.size();) {
+            const auto n = send(c, out.data() + sent, out.size() - sent, MSG_NOSIGNAL);
+            if (n <= 0) return;
+            sent += static_cast<size_t>(n);
+        }
+    }
+
+    Handler handler_;
+    int fd_;
+    std::thread thread_;
+};
+
+void test_onvif_vendors() {
+    using Req = FakeCamera::Request;
+    using Reply = FakeCamera::Reply;
+    const auto soap = [](const std::string& body) {
+        return "<?xml version=\"1.0\" encoding=\"UTF-8\"?><E:Envelope xmlns:E=\"http://www.w3.org/2003/05/soap-envelope\" "
+               "xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\" xmlns:tt=\"http://www.onvif.org/ver10/schema\"><E:Body>" +
+               body + "</E:Body></E:Envelope>";
+    };
+    const auto fault = [&](const std::string& code) {
+        return Reply{400, soap("<E:Fault><E:Code><E:Subcode><E:Value>" + code + "</E:Value></E:Subcode></E:Code></E:Fault>"), ""};
+    };
+    const auto profile = [](const std::string& token, int w, int h) {
+        return "<trt:Profiles token=\"" + token + "\"><tt:Name>" + token + "</tt:Name><tt:VideoEncoderConfiguration token=\"V" +
+               token + "\"><tt:Encoding>H265</tt:Encoding><tt:Resolution><tt:Width>" + std::to_string(w) +
+               "</tt:Width><tt:Height>" + std::to_string(h) + "</tt:Height></tt:Resolution></tt:VideoEncoderConfiguration></trt:Profiles>";
+    };
+    const std::string info = "<GetDeviceInformationResponse><Manufacturer>Acme</Manufacturer><Model>X1</Model></GetDeviceInformationResponse>";
+    const auto has = [](const Req& r, const char* s) { return r.body.find(s) != std::string::npos; };
+    // обычная камера; тесты ниже подменяют отдельные ответы
+    const auto normal = [&](const Req& r, const std::string& base) -> Reply {
+        if (has(r, "GetSystemDateAndTime")) return {400, "", ""};  // пустой ответ, но камера на связи
+        if (has(r, "GetDeviceInformation")) return {200, soap(info), ""};
+        // Category из запроса не учтена: media-сервис в списке не первый
+        if (has(r, "GetCapabilities"))
+            return {200, soap("<C><tt:Analytics><tt:XAddr>" + base + "/a</tt:XAddr></tt:Analytics><tt:Device><tt:XAddr>" + base +
+                              "/d</tt:XAddr></tt:Device><tt:Media><tt:XAddr>\n " + base + "/m \n</tt:XAddr></tt:Media></C>"), ""};
+        if (r.path != "/m") return fault("ter:ActionNotSupported");
+        if (has(r, "GetProfiles"))
+            return {200, soap("<trt:GetProfilesResponse>" + profile("P1", 2560, 1440) + profile("P2", 1920, 1080) +
+                              profile("P3", 640, 360) + "</trt:GetProfilesResponse>"), ""};
+        if (has(r, "GetStreamUri")) {
+            if (has(r, ">P1<")) return fault("ter:IncompleteConfiguration");  // самый крупный профиль не отдаётся
+            return {200, soap("<tt:Uri>\n rtsp://127.0.0.1:554/s?a=1&amp;p=" + std::string(has(r, ">P2<") ? "2" : "3") + " \n</tt:Uri>"), ""};
+        }
+        if (has(r, "GetVideoEncoderConfigurationOptions"))  // раздела H265 в этой версии ONVIF нет
+            return {200, soap("<tt:JPEG><tt:FrameRateRange><tt:Min>1</tt:Min><tt:Max>5</tt:Max></tt:FrameRateRange></tt:JPEG>"
+                              "<tt:H264><tt:FrameRateRange><tt:Min>1</tt:Min><tt:Max>25</tt:Max></tt:FrameRateRange></tt:H264>"), ""};
+        return {404, "<html>Not Found</html>", ""};
+    };
+
+    {
+        FakeCamera cam(normal);
+        const auto r = discovery::find_streams("127.0.0.1", cam.port, "u", "p");
+        CHECK(r.onvif && r.device.model == "X1");
+        CHECK(r.profiles.size() == 3 && !r.rejected);
+        CHECK(r.main && r.main->url == "rtsp://127.0.0.1:554/s?a=1&p=2" && r.main->width == 1920);
+        CHECK(r.sub && r.sub->url == "rtsp://127.0.0.1:554/s?a=1&p=3");
+
+        OnvifClient c("127.0.0.1", cam.port, "u", "p");
+        VideoEncoderOptions o;
+        CHECK(c.get_video_encoder_options("P1", "VP1", "H265", o) && o.fps_max == 25);
+        VideoEncoderConfig cfg;
+        cfg.raw_xml = "<trt:Configuration token=\"V\"/>";
+        CHECK(!c.set_video_encoder_config(cfg));  // 404 вместо ответа камеры
+    }
+    {   // только HTTP Digest, даже для времени, и пустое тело при отказе
+        FakeCamera cam([&](const Req& r, const std::string& base) -> Reply {
+            if (r.headers.find("Authorization: Digest username=\"u\"") == std::string::npos)
+                return {401, "", "WWW-Authenticate: Digest realm=\"r\", qop=\"auth\", nonce=\"n1\"\r\n"};
+            return normal(r, base);
+        });
+        CHECK(discovery::find_streams("127.0.0.1", cam.port, "u", "p").main.has_value());
+    }
+    {   // неверный пароль: сведения о себе камера отдаёт всем, профили нет
+        FakeCamera cam([&](const Req& r, const std::string& base) -> Reply {
+            if (has(r, "GetProfiles")) return fault("ter:NotAuthorized");
+            return normal(r, base);
+        });
+        const auto r = discovery::find_streams("127.0.0.1", cam.port, "u", "p");
+        CHECK(r.rejected && !r.main && r.device.model == "X1");
+    }
+    {   // мусор вместо XML: бесконечная вложенность и сотни мегабайт
+        std::string deep;
+        for (int i = 0; i < 500000; ++i) deep += "<a>";
+        for (int i = 0; i < 500000; ++i) deep += "</a>";
+        FakeCamera nested([&](const Req&, const std::string&) { return Reply{200, deep, ""}; });
+        CHECK(!discovery::find_streams("127.0.0.1", nested.port, "u", "p").main);
+        const std::string huge = soap("<!--" + std::string(200u << 20, 'x') + "-->" + info);
+        const auto big = std::make_unique<FakeCamera>([&](const Req&, const std::string&) { return Reply{200, huge, ""}; });
+        CHECK(!discovery::find_streams("127.0.0.1", big->port, "u", "p").onvif);
+    }
+    {   // название в GBK: базе и JSON нужен UTF-8
+        FakeCamera cam([&](const Req& r, const std::string& base) -> Reply {
+            if (has(r, "GetDeviceInformation"))
+                return {200, soap("<Manufacturer>\xBA\xA3\xBF\xB5 Cam</Manufacturer><Model>X1</Model>"), ""};
+            return normal(r, base);
+        });
+        const auto r = discovery::find_streams("127.0.0.1", cam.port, "u", "p");
+        CHECK(r.device.manufacturer == "???? Cam" && r.device.model == "X1");
+    }
+}
+
 void test_dts() {
     // ровный поток не меняется
     DtsSmoother even(90000);
@@ -330,9 +482,11 @@ void test_dates() {
 }  // namespace
 
 int main() {
+    std::setbuf(stdout, nullptr);  // при падении не потерять, что уже проверено
     test_motion();
     test_rtsp();
     test_onvif_profiles();
+    test_onvif_vendors();
     test_dts();
     test_probe_file();
     test_crypto();

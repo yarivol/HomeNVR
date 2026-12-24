@@ -11,7 +11,10 @@ Result find_streams(const std::string& ip, int port, const std::string& user, co
     OnvifClient onvif(ip, port, user, pass);
     res.onvif = onvif.get_device_information(res.device);
     // часть камер не отдаёт device info, но профили отдаёт — пробуем в любом случае
-    if (!onvif.get_profiles(res.profiles)) return res;
+    if (!onvif.get_profiles(res.profiles)) {
+        res.rejected = onvif.rejected();
+        return res;
+    }
     res.onvif = true;
 
     auto resolve = [&](const OnvifProfile& p) -> std::optional<Stream> {
@@ -20,10 +23,16 @@ Result find_streams(const std::string& ip, int port, const std::string& user, co
         return Stream{rtsp::strip_credentials(uri), p.width, p.height};
     };
     // запись — самый крупный профиль, движение и live — самый мелкий (ТЗ §73.3)
-    res.main = resolve(res.profiles.front());
-    if (res.profiles.size() > 1) {
-        res.sub = resolve(res.profiles.back());
-        if (res.sub && res.main && res.sub->url == res.main->url) res.sub.reset();
+    // Выключенный профиль камера показывает в списке, но адреса не даёт: берём следующий
+    auto first = res.profiles.begin();
+    while (first != res.profiles.end() && !(res.main = resolve(*first))) ++first;
+    if (!res.main) {
+        res.rejected = onvif.rejected();
+        return res;
+    }
+    for (auto last = res.profiles.end() - 1; last != first && !res.sub; --last) {
+        res.sub = resolve(*last);
+        if (res.sub && res.sub->url == res.main->url) res.sub.reset();
     }
     return res;
 }
