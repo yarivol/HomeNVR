@@ -136,7 +136,9 @@ SegmentRecorder::SegmentRecorder(db::Database& db, std::string recordings_path)
     : db_(db), root_(std::move(recordings_path)), writer_(db, root_) {}
 
 std::string SegmentRecorder::state_str() const {
-    switch (state_.load()) {
+    const int state = state_;
+    if (disk_failed() && state != kStopped) return "error";
+    switch (state) {
         case kRunning: return "running";
         case kError: return "error";
         case kArmed: return "armed";

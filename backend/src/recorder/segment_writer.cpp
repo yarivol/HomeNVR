@@ -81,7 +81,7 @@ bool fits_mp4(const AVOutputFormat* fmt, AVCodecID id) {
 }  // namespace
 
 SegmentWriter::SegmentWriter(db::Database& db, std::string recordings_path)
-    : db_(db), root_(std::move(recordings_path)) {}
+    : db_(db), root_(std::move(recordings_path)), syncer_((fs::path(root_) / "camera").generic_string()) {}
 
 // По монотонным часам: перевод системного времени назад иначе остановил бы
 // нарезку, и сегмент рос бы часами
@@ -180,6 +180,7 @@ bool SegmentWriter::open(AVFormatContext* in, int video_idx, int audio_idx, doub
     if (avio_open(&out_->pb, full.c_str(), AVIO_FLAG_WRITE) < 0 ||
         avformat_write_header(out_, nullptr) < 0) {
         spdlog::error("recorder: cannot open segment file");
+        syncer_.mark_failed();
         free_output();
         std::error_code ec;
         fs::remove(full, ec);
@@ -215,6 +216,7 @@ bool SegmentWriter::write_out(AVPacket* pkt, int out_index) {
     if (++write_errors_ == 1) spdlog::warn("recorder: write frame failed");
     if (write_errors_ < kMaxWriteErrors) return true;
     spdlog::error("recorder: запись в файл невозможна (диск?)");
+    syncer_.mark_failed();
     return false;
 }
 

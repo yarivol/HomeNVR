@@ -357,6 +357,15 @@ on_disk 'rm -f /d/fill /d/fill2 /d/fill3'
 check "место появилось: запись пошла сама" until_ok 60 status_is recording running
 sql "UPDATE system_settings SET value='true' WHERE key='overwrite_enabled'" >/dev/null
 
+echo "=== диск не принимает файлы"
+on_disk 'mv /d/recordings/camera /d/away && touch /d/recordings/camera'
+api -X PATCH $BASE/api/admin/settings -d '{"segment_duration_sec":120}' >/dev/null
+check "об этом сказано" until_ok 40 body_has /api/storage '"disk_failed":true'
+check "и в состоянии системы запись с ошибкой" status_is recording error
+on_disk 'rm /d/recordings/camera && mv /d/away /d/recordings/camera'
+check "диск ожил: запись пошла сама" until_ok 60 status_is recording running
+check "и предупреждения больше нет" until_ok 20 body_has /api/storage '"disk_failed":false'
+
 echo "=== база потеряна, а диск полон"
 check "есть что возвращать" until_ok 150 sql_ge "SELECT count(*) FROM recordings WHERE ended_at IS NOT NULL" 1
 docker stop -t 30 homenvr-backend >/dev/null

@@ -40,6 +40,7 @@ export default function HomePage() {
   const [events, setEvents] = useState<MotionEvent[]>(cachedEvents);
   const [archiveMissing, setArchiveMissing] = useState(false);
   const [diskFull, setDiskFull] = useState(false);
+  const [diskFailed, setDiskFailed] = useState(false);
   const [eventsLoaded, setEventsLoaded] = useState(cachedEvents.length > 0);
   // анимация появления — только при самом первом заходе, не при возвратах
   const [animate] = useState(!firstMountDone);
@@ -60,17 +61,21 @@ export default function HomePage() {
         .catch(() => {})
         .finally(() => setEventsLoaded(true));
     const loadStorage = () =>
-      apiJson<{ archive_missing: boolean; disk_full: boolean }>("/api/storage")
+      apiJson<{ archive_missing: boolean; disk_full: boolean; disk_failed: boolean }>("/api/storage")
         .then((s) => {
           setArchiveMissing(s.archive_missing);
           setDiskFull(s.disk_full);
+          setDiskFailed(s.disk_failed);
         })
         .catch(() => {});
     loadCamera();
     loadEvents();
     loadStorage();
     // подстраховка на случай, если WebSocket не проходит через чужой прокси
-    const poll = setInterval(loadCamera, REFRESH_MS);
+    const poll = setInterval(() => {
+      loadCamera();
+      loadStorage();
+    }, REFRESH_MS);
 
     // realtime-обновления через WebSocket (ТЗ §41), с автореконнектом —
     // backend может перезапуститься, соединение надо поднимать заново
@@ -156,6 +161,12 @@ export default function HomePage() {
         <p role="alert" className="text-sm text-red-600">
           На диске кончилось место, запись остановлена. Освободите его
           {user.role === "ADMIN" ? " или включите в настройках удаление старых записей." : "."}
+        </p>
+      )}
+
+      {diskFailed && (
+        <p role="alert" className="text-sm text-red-600">
+          Видео не записывается: диск с архивом не принимает файлы. Проверьте, исправен ли он.
         </p>
       )}
 

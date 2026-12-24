@@ -485,6 +485,7 @@ interface StorageStats {
   usage_percent: number;
   archive_missing: boolean;
   disk_full: boolean;
+  disk_failed: boolean;
   oldest_recording?: string;
   newest_recording?: string;
 }
@@ -528,6 +529,13 @@ function StorageForm({ s, stats }: { s: Settings; stats: StorageStats }) {
         <p role="alert" className="text-sm text-red-600">
           На диске кончилось место, запись остановлена. Освободите его или включите ниже удаление старых записей:
           запись продолжится сама в течение минуты.
+        </p>
+      )}
+      {stats.disk_failed && (
+        <p role="alert" className="text-sm text-red-600">
+          Видео не записывается: диск с архивом не принимает файлы. Скорее всего, он неисправен или из-за ошибок
+          перешёл в режим «только чтение». Подробности покажет команда dmesg на сервере. Когда диск заработает,
+          запись продолжится сама.
         </p>
       )}
       <Row label="Занято на диске" value={`${stats.usage_percent}%`} />

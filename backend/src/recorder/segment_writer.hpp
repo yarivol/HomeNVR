@@ -31,6 +31,7 @@ public:
 
     void close();
     bool is_open() const { return out_ != nullptr; }
+    bool disk_failed() const { return syncer_.failed(); }  // видео не доходит до диска
     double elapsed_sec() const;  // длительность сегмента к этому моменту
     bool clock_changed() const;  // часы сервера перевели уже после начала сегмента
 

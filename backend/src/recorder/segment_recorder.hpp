@@ -41,6 +41,9 @@ public:
     // На диске кончилось место, запись остановлена до его появления
     bool no_space() const { return no_space_; }
 
+    // Диск есть, но видео на него не пишется: сломан или перешёл в «только чтение»
+    bool disk_failed() const { return !no_space_ && writer_.disk_failed(); }
+
 private:
     enum State { kStopped, kRunning, kError, kArmed };
 
