@@ -72,6 +72,7 @@ export default function ArchivePage() {
   const [exporting, setExporting] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const requestRef = useRef(0); // номер последнего запроса просмотра: поздние ответы отбрасываем
+  const busyRef = useRef<Promise<unknown> | null>(null); // видео, которое сервер сейчас готовит
   const pendingRef = useRef<number | null>(null); // момент события, с которым открыли страницу
 
   // /archive?at=<ISO> — переход от события. Параметр читаем один раз и убираем
@@ -123,11 +124,19 @@ export default function ArchivePage() {
     setMessage("");
     setPreparing(true);
     setPosition(start);
+    // по шкале кликают несколько раз подряд, а сервер копирует видео на каждый запрос:
+    // дожидаемся начатого и просим только последнее место
+    while (busyRef.current) {
+      await busyRef.current.catch(() => {});
+      if (request !== requestRef.current) return;
+    }
     try {
-      const res = await apiJson<{ url: string; parts: Part[]; next?: number }>("/api/archive/session", {
+      const job = apiJson<{ url: string; parts: Part[]; next?: number }>("/api/archive/session", {
         method: "POST",
         body: JSON.stringify({ start: new Date(start).toISOString(), end: new Date(end).toISOString() }),
       });
+      busyRef.current = job;
+      const res = await job.finally(() => (busyRef.current = null));
       if (request === requestRef.current) setSession({ ...res, start, end: res.next ?? end });
     } catch (err) {
       if (request === requestRef.current) setMessage(err instanceof Error ? err.message : "Ошибка");

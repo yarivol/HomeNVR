@@ -5,6 +5,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -26,6 +27,28 @@ constexpr double kMaxSessionSec = 2 * 3600;
 // Обычная камера пишет столько за десять минут, а 4K за две-три. Готовить больше за раз
 // значит заставлять ждать: на слабой машине 10 минут 4K собирались 9 секунд
 constexpr long long kMaxSessionBytes = 300LL * 1024 * 1024;
+
+// Потоков для запросов всего семь (см. main.cpp), и встал бы весь сайт, если бы все они
+// ждали диска: он бывает занят, а бывает и зависшим. Любое обращение к архиву проходит здесь
+class ArchiveSlot {
+public:
+    explicit ArchiveSlot(const SegmentRecorder& recorder) : stuck_(recorder.disk_stuck()), index_(++used_) {}
+    ~ArchiveSlot() { --used_; }
+    ArchiveSlot(const ArchiveSlot&) = delete;
+    ArchiveSlot& operator=(const ArchiveSlot&) = delete;
+
+    bool ok() const { return !stuck_ && index_ <= kMax; }
+    crow::response error() const {
+        return json_error(503, stuck_ ? "Диск с архивом не отвечает, проверьте, исправен ли он"
+                                      : "Сервер занят другими видео, попробуйте через несколько секунд");
+    }
+
+private:
+    static constexpr int kMax = 4;
+    static inline std::atomic<int> used_{0};
+    const bool stuck_;
+    const int index_;
+};
 
 // Плейлист или кусок видео
 crow::response serve_file(const std::string& dir, const std::string& file) {
@@ -158,9 +181,8 @@ void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& ex
                 return json_error(400, "Некорректные данные");
             }
 
-            // потоков для запросов всего несколько: зависни они на диске, встал бы весь сайт
-            if (recorder.disk_stuck())
-                return json_error(503, "Диск с архивом не отвечает, проверьте, исправен ли он");
+            const ArchiveSlot slot(recorder);
+            if (!slot.ok()) return slot.error();
 
             media::ArchiveRange range;
             try {
@@ -223,8 +245,10 @@ void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& ex
     // POST /api/export {start, end} — задача на скачивание MP4 (ТЗ §15).
     // next — как у архива: файл кончается на смене формата, остальное просить отсюда
     CROW_ROUTE(app, "/api/export").methods(crow::HTTPMethod::POST)(
-        [&db, &exporter](const crow::request& req) {
+        [&db, &exporter, &recorder](const crow::request& req) {
             if (!auth::require_user(req, db)) return json_error(401, "Нет авторизации");
+            const ArchiveSlot slot(recorder);
+            if (!slot.ok()) return slot.error();
 
             const auto body = json_object(req);
             if (!body || !body.has("start") || !body.has("end"))

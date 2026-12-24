@@ -36,7 +36,7 @@ include(FetchContent)
 FetchContent_Declare(
     crow
     GIT_REPOSITORY https://github.com/CrowCpp/Crow.git
-    GIT_TAG v1.2.0
+    GIT_TAG v1.3.5  # до 1.3.0 запросы раздавались и занятым потокам
     GIT_SHALLOW TRUE
 )
 set(CROW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)

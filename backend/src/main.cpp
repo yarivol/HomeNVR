@@ -244,7 +244,7 @@ int main() {
             ws_hub.add(&conn);
             spdlog::debug("ws client connected (total: {})", ws_hub.size());
         })
-        .onclose([&ws_hub](crow::websocket::connection& conn, const std::string& reason) {
+        .onclose([&ws_hub](crow::websocket::connection& conn, const std::string& reason, std::uint16_t) {
             ws_hub.remove(&conn);
             spdlog::debug("ws client disconnected: {}", reason);
         })
@@ -265,10 +265,10 @@ int main() {
     // SIGTERM/SIGINT ловит сам Crow: run() возвращается, и модули ниже
     // останавливаются штатно, закрывая активный сегмент
 
-    // M1: 4 воркера — долгие запросы (архивная сессия до 60 c) не должны
-    // на 2-ядерной VM (hardware_concurrency = 2) исчерпать пул и «уронить»
-    // /health до ложного unhealthy + рестарта от autoheal
-    app.port(cfg.port).multithreaded().concurrency(4).run();
+    // M1: 8 потоков, один из них принимает соединения. Долгие запросы (подготовка архива,
+    // проверка камеры) держат свой поток десятки секунд и не должны исчерпать все: иначе
+    // встанет и живое видео, и /health, и autoheal перезапустит здоровый backend
+    app.port(cfg.port).multithreaded().concurrency(8).run();
 
     exporter.stop();
     live.stop();

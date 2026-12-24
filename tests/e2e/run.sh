@@ -91,6 +91,13 @@ sleep 3
 check "новое название камеры не прерывает запись" test "$(segments)" = "$COUNT"
 check "событие движения с картинкой" until_ok 90 sql_ge "SELECT count(*) FROM motion_events WHERE thumbnail_path IS NOT NULL AND recording_id IS NOT NULL" 1
 
+echo "=== долгий запрос не мешает остальным"
+# камеры по этому адресу нет, проверка ждёт её секунд двадцать
+api -X POST $BASE/api/camera/test -d '{"ip":"10.255.255.1","onvif_port":80,"username":"a","password":"b","rtsp_url":"rtsp://10.255.255.1/x"}' >/dev/null &
+sleep 1
+check "живое видео в это время не ждёт" bash -c "for i in \$(seq 30); do curl -sf -m 3 -b $JAR -o /dev/null $BASE/stream/live/index.m3u8 || exit 1; done"
+wait $!
+
 echo "=== обход всего API"
 bash scripts/smoke_test.sh admin password1 | grep -E 'FAIL|ИТОГ'
 check "smoke_test.sh" test "${PIPESTATUS[0]}" = 0
