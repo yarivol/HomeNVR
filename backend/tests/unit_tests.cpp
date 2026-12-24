@@ -14,12 +14,14 @@
 #include <thread>
 
 #include "../src/api/common.hpp"
+#include "../src/camera/connection_sharing.hpp"
 #include "../src/camera/discovery.hpp"
 #include "../src/camera/onvif_client.hpp"
 #include "../src/camera/rtsp_url.hpp"
 #include "../src/common/crypto.hpp"
 #include "../src/common/process.hpp"
 #include "../src/media/archive_range.hpp"
+#include "../src/motion/live_clock.hpp"
 #include "../src/motion/motion_analyzer.hpp"
 #include "../src/recorder/audio_transcoder.hpp"
 #include "../src/recorder/dts_smoother.hpp"
@@ -369,6 +371,52 @@ void test_onvif_vendors() {
     }
 }
 
+void test_connection_sharing() {
+    // камера отказала мне трижды, а другим между попытками отдавала видео
+    RefusalCounter r;
+    CHECK(!r.failed(99'000, 100'000));
+    CHECK(!r.failed(109'500, 110'000));
+    CHECK(r.failed(119'500, 120'000));
+    // камера пропала для всех: это не отказ, сколько ни пробуй
+    RefusalCounter gone;
+    bool refused = false;
+    for (int i = 0; i < 20; ++i) refused |= gone.failed(100'500, 100'000 + i * 10'000);
+    CHECK(!refused);
+
+    ConnectionSharing s;
+    int changes = 0;
+    s.set_on_change([&] { ++changes; });
+    CHECK(s.level() == ConnectionSharing::kSeparate);
+    s.refused("эфир");
+    CHECK(s.level() == ConnectionSharing::kMotionFromLive && changes == 1);
+    s.refused("запись");  // место ещё не успело освободиться
+    CHECK(s.level() == ConnectionSharing::kMotionFromLive && changes == 1);
+    s.reset();
+    CHECK(s.level() == ConnectionSharing::kSeparate);
+}
+
+// Эфир приходит кусками по 2 с, а часы камеры за сутки уходят на 17 с
+void test_live_clock() {
+    for (const double drift : {0.0002, -0.0002}) {
+        const double start = 1000, segment = 2, step = 0.2;
+        LiveClock clock(start + segment + 0.5, segment + 0.5);  // первый кусок прочитан через 0,5 с
+        double worst = 0;
+        bool ok = true;
+        for (int s = 0; s < 86400 / 2; ++s) {
+            const double seen = start + (s + 1) * segment + 0.5 + (s * 7 % 10) * 0.1;
+            for (double t = 0; t < segment - 0.01; t += step) {
+                const double taken = s * segment + t;
+                ok &= clock.feed(taken * (1 + drift), seen);
+                worst = std::max(worst, std::abs(clock.time() - (start + taken)));
+            }
+        }
+        CHECK(ok);
+        CHECK(worst < 0.3);
+        CHECK(clock.lag() > 3 && clock.lag() < 4);
+        CHECK(!clock.feed(1.4, start + 86410));  // эфир начался заново
+    }
+}
+
 // Дорожка звука обязана быть без дыр от начала до конца видео, что бы ни слала камера
 void test_audio_gaps() {
     struct Result { double from = -1, to = 0, hole = 0; };
@@ -532,6 +580,8 @@ int main() {
     test_rtsp();
     test_onvif_profiles();
     test_onvif_vendors();
+    test_connection_sharing();
+    test_live_clock();
     test_audio_gaps();
     test_dts();
     test_probe_file();

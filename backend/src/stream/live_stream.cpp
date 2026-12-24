@@ -129,9 +129,11 @@ double LiveStream::run_ffmpeg(const std::string& url, rtsp::Audio audio, bool he
 
     // -timeout: замерший RTSP не должен оставлять «живой» процесс с мёртвым
     // плейлистом. rw_timeout ffmpeg CLI как опцию ввода не принимает.
-    std::vector<std::string> args = {
-        "ffmpeg", "-loglevel", "error", "-rtsp_transport", "tcp",
-        "-timeout", "15000000", "-i", url, "-map", "0:v:0", "-c:v", "copy"};
+    std::vector<std::string> args = {"ffmpeg", "-loglevel", "error"};
+    const bool from_camera = !url.empty();
+    if (from_camera) args.insert(args.end(), {"-rtsp_transport", "tcp", "-timeout", "15000000", "-i", url});
+    else args.insert(args.end(), {"-f", "nut", "-i", "pipe:0"});
+    args.insert(args.end(), {"-map", "0:v:0", "-c:v", "copy"});
     const bool with_audio = audio == rtsp::Audio::Playing;
     if (with_audio) {
         // камеры почти всегда отдают G.711 — браузер его в HLS не играет.
@@ -153,8 +155,10 @@ double LiveStream::run_ffmpeg(const std::string& url, rtsp::Audio audio, bool he
     args.insert(args.end(), {"-start_number", std::to_string(number), live_path_ + "/index.m3u8"});
 
     const auto started = std::chrono::steady_clock::now();
-    const pid_t pid = proc::spawn(args, fds[1]);
+    const int feed = from_camera ? -1 : recorder_.tap->open(with_audio);
+    const pid_t pid = proc::spawn(args, fds[1], feed);
     close(fds[1]);
+    if (feed >= 0) close(feed);
     if (pid < 0) {
         close(fds[0]);
         return 0;
@@ -183,6 +187,7 @@ double LiveStream::run_ffmpeg(const std::string& url, rtsp::Audio audio, bool he
         if (!ec && written != seen) {
             seen = written;
             changed = now;
+            if (from_camera) last_camera_ms_ = avx::Interrupt::now_ms();
             const Playlist list = read_playlist(playlist);
             if (list.longest > kMaxSegmentSec) {
                 fs::remove(playlist, ec);  // плеер, поверив ему, часами не спросит следующий
@@ -213,6 +218,7 @@ double LiveStream::run_ffmpeg(const std::string& url, rtsp::Audio audio, bool he
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
+    if (!from_camera) recorder_.tap->close();
     if (!exited) proc::terminate(pid);
     close(fds[0]);
     const double alive_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
@@ -233,8 +239,24 @@ bool LiveStream::pick_source(std::string& url, std::string& codec, rtsp::Audio& 
             seen = rtsp::probe(url, 10, &running_, &codec, nullptr, &audio);
         }
     }
-    if (!seen) return false;
+    if (!seen) {
+        if (sharing_ && refusals_.failed(recorder_.last_packet_ms())) sharing_->refused("эфир");
+        return false;
+    }
+    refusals_.clear();
+    return playable(codec);
+}
 
+bool LiveStream::pick_recorder(std::string& codec, rtsp::Audio& audio) {
+    // за три секунды становится ясно, шлёт ли камера и звук
+    interruptible_sleep(3);
+    if (!running_ || reload_requested_ || !camera_alive_()) return false;
+    codec = recorder_.codec();
+    audio = audio_steady_ && audio_steady_() > 1 ? rtsp::Audio::Playing : rtsp::Audio::Silent;
+    return playable(codec);
+}
+
+bool LiveStream::playable(const std::string& codec) {
     const bool plays = media::browser_plays(codec);
     std::lock_guard lock(mutex_);
     if (!plays && unplayable_codec_ != codec) spdlog::warn("live: камера отдаёт {}, браузер его не играет", codec);
@@ -262,8 +284,10 @@ void LiveStream::run() {
         clean_output();
         std::string codec;
         auto audio = rtsp::Audio::None;
-        if (!pick_source(url, codec, audio)) {
-            interruptible_sleep(5);
+        const bool shared = sharing_ && sharing_->level() == ConnectionSharing::kLiveFromRecorder;
+        if (shared) url.clear();
+        if (!(shared ? pick_recorder(codec, audio) : pick_source(url, codec, audio))) {
+            interruptible_sleep(shared ? 1 : 5);
             continue;
         }
         // объявленный, но молчащий звук ffmpeg ждал бы вечно, и эфира не было бы совсем

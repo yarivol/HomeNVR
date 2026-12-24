@@ -8,7 +8,9 @@
 #include <string>
 #include <thread>
 
+#include "../camera/connection_sharing.hpp"
 #include "../db/database.hpp"
+#include "packet_tap.hpp"
 #include "segment_writer.hpp"
 
 class SegmentRecorder {
@@ -37,6 +39,23 @@ public:
 
     // Камера прямо сейчас отдаёт данные (видеопакет был в последние 10 с)
     bool receiving() const;
+
+    // Когда пришёл последний кадр (steady-часы, мс), 0 — потока нет
+    long long last_packet_ms() const { return last_packet_ms_; }
+
+    // Подключения к камере на всех; others — когда видео последний раз получали эфир и движение
+    // motion_lag — на сколько секунд опаздывает движение, найденное в эфире
+    void set_sharing(ConnectionSharing* sharing, std::function<long long()> others, std::function<double()> motion_lag) {
+        sharing_ = sharing;
+        others_ms_ = std::move(others);
+        motion_lag_ = std::move(motion_lag);
+    }
+    // Те же пакеты для эфира, если камера не пускает его саму
+    PacketTap& tap() { return tap_; }
+    std::string video_codec() {
+        std::lock_guard lock(mutex_);
+        return video_codec_;
+    }
 
     // Сколько секунд подряд камера отдаёт звук; 0 — не отдаёт
     double audio_steady_sec() const;
@@ -68,6 +87,13 @@ private:
     db::Database& db_;
     std::string root_;
     SegmentWriter writer_;
+
+    PacketTap tap_;
+    ConnectionSharing* sharing_ = nullptr;
+    std::function<long long()> others_ms_;
+    std::function<double()> motion_lag_;
+    RefusalCounter refusals_;  // только поток run()
+    std::string video_codec_;
 
     EventFn event_fn_;
     UrlProvider url_provider_;

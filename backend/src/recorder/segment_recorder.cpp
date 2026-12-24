@@ -262,6 +262,8 @@ void SegmentRecorder::run() {
         // сессия закончилась (любым путём) — файл и строка в БД закрываются здесь
         const bool was_recording = writer_.is_open();
         writer_.close();
+        tap_.close();
+        const bool connected = last_packet_ms_ != 0;
         last_packet_ms_ = 0;
         state_ = kStopped;
         if (was_recording) emit("recording.stopped");
@@ -270,6 +272,10 @@ void SegmentRecorder::run() {
             state_ = kError;
             emit("recording.error");
             if (no_space_) continue;
+            if (sharing_ && !connected) {
+                if (refusals_.failed(others_ms_())) sharing_->refused("запись");
+                sharing_->recorder_failed();
+            }
             const bool stable = std::chrono::steady_clock::now() - started > kStableSession;
             interruptible_sleep(stable ? 1 : kReconnectSec);
         }
@@ -282,6 +288,10 @@ bool SegmentRecorder::record_session(const std::string& url, bool by_motion) {
     Input in;
     if (!in.open(url, irq)) return false;
 
+    {
+        std::lock_guard lock(mutex_);
+        video_codec_ = avcodec_get_name(in.ctx->streams[in.video]->codecpar->codec_id);
+    }
     const int segment_sec = setting_int("segment_duration_sec", 300);
     const int pre_buffer_sec = setting_int("pre_buffer_sec", 10);
     const int cooldown_sec = setting_int("motion_cooldown_sec", 10) + kCooldownOverlapSec;
@@ -306,6 +316,7 @@ bool SegmentRecorder::record_session(const std::string& url, bool by_motion) {
             return false;
         }
 
+        tap_.push(in.ctx, in.video, in.audio, pkt.p);
         const int si = pkt.p->stream_index;
         const bool is_video = si == in.video;
         if (!is_video && si != in.audio) continue;
@@ -316,6 +327,10 @@ bool SegmentRecorder::record_session(const std::string& url, bool by_motion) {
                                                 : ts * av_q2d(in.ctx->streams[si]->time_base);
         if (is_video) {
             irq.arm_seconds(kReadTimeoutSec);
+            if (last_packet_ms_ == 0) {
+                refusals_.clear();
+                if (sharing_) sharing_->recorder_connected();
+            }
             last_packet_ms_ = avx::Interrupt::now_ms();
             if (last_video_sec >= 0 && std::abs(sec - last_video_sec) > kMaxJumpSec) {
                 spdlog::warn("recorder: скачок времени потока, начинаем новый сегмент");
@@ -344,7 +359,8 @@ bool SegmentRecorder::record_session(const std::string& url, bool by_motion) {
                 emit("recording.stopped");
             }
             prebuf.push(pkt.p, is_video, sec);
-            if (key) prebuf.prune(pre_buffer_sec);
+            // движение, найденное в эфире, приходит с опозданием: запас нужен больше
+            if (key) prebuf.prune(pre_buffer_sec + (motion_lag_ ? motion_lag_() : 0));
             continue;
         }
 

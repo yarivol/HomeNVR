@@ -188,13 +188,13 @@ mic_live() { # mic_live <1|0>: есть ли звук в последнем ку
   [ "$([ "$n" -gt 0 ] && echo 1 || echo 0)" = "$1" ] && code_is /stream/live/index.m3u8 200
 }
 T0=$(date -u +%FT%TZ)
-api -X PATCH $BASE/api/camera -d '{"rtsp_url":"rtsp://mic:8554/main","rtsp_sub_url":""}' >/dev/null
+api -X PATCH $BASE/api/camera -d '{"rtsp_url":"rtsp://fussy:8554/main","rtsp_sub_url":""}' >/dev/null
 sleep 5
 check "микрофон выключен: эфир есть" until_ok 40 mic_live 0
 sleep 5
-docker exec homenvr-test-mic rm /tmp/mute
+docker exec homenvr-test-fussy rm /tmp/mute
 check "микрофон включили: звук в эфире появился сам" until_ok 100 mic_live 1
-docker exec homenvr-test-mic touch /tmp/mute
+docker exec homenvr-test-fussy touch /tmp/mute
 check "выключили на ходу: эфир продолжается без звука" until_ok 40 mic_live 0
 api -X POST $BASE/api/camera/autodetect -d '{}' >/dev/null
 sleep 5
@@ -205,6 +205,28 @@ holes() { for f in $(sql "SELECT file_path FROM recordings WHERE ended_at IS NOT
 done; }
 check "в архиве звук без дыр, вместо пауз тишина" test -z "$(holes)"
 check "и файлы за это время есть" sql_ge "SELECT count(*) FROM recordings WHERE ended_at IS NOT NULL AND started_at > '$T0'" 2
+check "обычная камера снова пишется" until_ok 60 status_is recording running
+
+echo "=== камера пускает мало подключений"
+for limit in 2 1; do
+  EVENTS=$(sql "SELECT count(*) FROM motion_events")
+  T0=$(date -u +%FT%TZ)
+  api -X PATCH $BASE/api/camera -d "{\"rtsp_url\":\"rtsp://fussy:856$limit/main\",\"rtsp_sub_url\":\"\"}" >/dev/null
+  sleep 5
+  check "подключений $limit: запись идёт" until_ok 120 sql_ge "SELECT count(*) FROM recordings WHERE started_at > '$T0' AND started_at < now() - interval '20 s' AND ended_at IS NULL" 1
+  check "подключений $limit: эфир идёт" until_ok 60 code_is /stream/live/index.m3u8 200
+  check "подключений $limit: движение ищется" until_ok 120 sql_ge "SELECT count(*) FROM motion_events WHERE recording_id IS NOT NULL AND thumbnail_path IS NOT NULL" $((EVENTS + 1))
+  check "подключений $limit: всё идёт одновременно" bash -c "for i in \$(seq 10); do sleep 2; curl -sf -b $JAR -o /dev/null $BASE/stream/live/index.m3u8 && curl -s -b $JAR $BASE/api/system/status | grep -q '\"recording\":\"running\"' || exit 1; done"
+  check "подключений $limit: проверка камеры не пугает" grep -q '"rtsp":{[^}]*"ok":true' <(api -X POST $BASE/api/camera/test -d '{}')
+done
+# движение, найденное в эфире, видно позже: начало события всё равно должно попасть в запись
+api -X PATCH $BASE/api/admin/settings -d '{"recording_mode":"motion","pre_buffer_sec":1,"motion_cooldown_sec":2}' >/dev/null
+sleep 40
+FRESH="motion_events e WHERE e.ended_at IS NOT NULL AND e.started_at > '$(date -u +%FT%TZ)'"
+check "по движению на одном подключении: события есть" until_ok 180 sql_ge "SELECT count(*) FROM $FRESH" 3
+check "по движению на одном подключении: они в записи с начала" sql_is "SELECT count(*) FROM $FRESH AND NOT EXISTS (SELECT 1 FROM recordings r WHERE r.started_at <= e.started_at AND coalesce(r.ended_at, now()) > e.started_at)" 0
+api -X PATCH $BASE/api/admin/settings -d '{"recording_mode":"continuous","pre_buffer_sec":10,"motion_cooldown_sec":5}' >/dev/null
+api -X POST $BASE/api/camera/autodetect -d '{}' >/dev/null
 check "обычная камера снова пишется" until_ok 60 status_is recording running
 
 echo "=== неверный пароль камеры"

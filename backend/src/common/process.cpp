@@ -16,7 +16,7 @@ extern char** environ;
 
 namespace proc {
 
-pid_t spawn(const std::vector<std::string>& argv, int stderr_fd) {
+pid_t spawn(const std::vector<std::string>& argv, int stderr_fd, int stdin_fd) {
     std::vector<char*> args;
     args.reserve(argv.size() + 1);
     for (const auto& a : argv) args.push_back(const_cast<char*>(a.c_str()));
@@ -35,7 +35,8 @@ pid_t spawn(const std::vector<std::string>& argv, int stderr_fd) {
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     // ffmpeg читает команды со stdin — отдаём ему пустоту
-    posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    if (stdin_fd >= 0) posix_spawn_file_actions_adddup2(&fa, stdin_fd, STDIN_FILENO);
+    else posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
     if (stderr_fd >= 0) posix_spawn_file_actions_adddup2(&fa, stderr_fd, STDERR_FILENO);
 
     pid_t pid = -1;

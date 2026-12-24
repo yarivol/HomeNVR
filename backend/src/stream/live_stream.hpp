@@ -8,7 +8,9 @@
 #include <string>
 #include <thread>
 
+#include "../camera/connection_sharing.hpp"
 #include "../camera/rtsp_probe.hpp"
+#include "../recorder/packet_tap.hpp"
 
 class LiveStream {
 public:
@@ -36,6 +38,20 @@ public:
     // true — камера сейчас точно отдаёт поток (данные получает рекордер)
     void set_camera_alive(std::function<bool()> fn) { camera_alive_ = std::move(fn); }
 
+    // Источник на случай, если камера не пускает эфир: пакеты рекордера
+    struct Recorder {
+        PacketTap* tap;
+        std::function<std::string()> codec;
+        std::function<long long()> last_packet_ms;
+    };
+    void set_sharing(ConnectionSharing* sharing, Recorder recorder) {
+        sharing_ = sharing;
+        recorder_ = std::move(recorder);
+    }
+    // Когда эфир последний раз получил видео прямо от камеры (steady-часы, мс)
+    long long last_camera_ms() const { return last_camera_ms_; }
+    std::string playlist() const { return live_path_ + "/index.m3u8"; }
+
     // Сколько секунд подряд камера отдаёт звук (слышит рекордер); 0 — не отдаёт
     void set_audio_steady(std::function<double()> fn) { audio_steady_ = std::move(fn); }
 
@@ -46,12 +62,17 @@ public:
 private:
     void run();
     // Один запуск ffmpeg: от старта до выхода/остановки. Возвращает время жизни, сек.
+    // Пустой url — видео берём у рекордера
     double run_ffmpeg(const std::string& url, rtsp::Audio audio, bool hevc);
     void clean_output();
     void interruptible_sleep(int seconds);
     std::string url_from(const UrlProvider& provider);
     // Открывает камеру и выбирает поток для показа. false — показывать нечего
     bool pick_source(std::string& url, std::string& codec, rtsp::Audio& audio);
+
+    // То же, но от рекордера: false — он сам пока без видео
+    bool pick_recorder(std::string& codec, rtsp::Audio& audio);
+    bool playable(const std::string& codec);
 
     std::string live_path_;
     UrlProvider url_provider_, main_url_provider_;
@@ -61,6 +82,10 @@ private:
     bool audio_lost_ = false;    // звук пропал на ходу; только поток run()
     std::function<bool()> camera_alive_;
     std::function<double()> audio_steady_;
+    ConnectionSharing* sharing_ = nullptr;
+    Recorder recorder_;
+    RefusalCounter refusals_;  // только поток run()
+    std::atomic<long long> last_camera_ms_{0};
 
     std::atomic<bool> running_{false};
     std::atomic<bool> reload_requested_{false};

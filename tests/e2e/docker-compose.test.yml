@@ -13,9 +13,9 @@ services:
       RTSP_HOST: camera
     volumes:
       - ./tests/e2e/onvif_camera.py:/onvif_camera.py:ro
-  mic:
+  fussy:
     image: python:3.13-alpine
-    container_name: homenvr-test-mic
-    command: python -u /mic.py
+    container_name: homenvr-test-fussy
+    command: python -u /fussy_camera.py
     volumes:
-      - ./tests/e2e/mic.py:/mic.py:ro
+      - ./tests/e2e/fussy_camera.py:/fussy_camera.py:ro

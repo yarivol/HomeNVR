@@ -9,12 +9,12 @@
 namespace proc {
 
 // Запускает argv[0] из PATH. Возвращает pid или -1.
-// stderr_fd >= 0 — дескриптор, куда направить stderr процесса.
+// stderr_fd >= 0 — дескриптор, куда направить stderr процесса; stdin_fd >= 0 — откуда его stdin.
 //
 // Почему posix_spawn, а не fork+exec: между fork и exec у ребёнка обработчики
 // сигналов и сигнальный pipe asio ОБЩИЕ с backend'ом. SIGTERM, посланный
 // ребёнку в этот момент, доезжал до Crow, и backend выключался целиком.
-pid_t spawn(const std::vector<std::string>& argv, int stderr_fd = -1);
+pid_t spawn(const std::vector<std::string>& argv, int stderr_fd = -1, int stdin_fd = -1);
 
 // SIGTERM, ожидание до grace_ms, затем SIGKILL. Процесс гарантированно собран.
 void terminate(pid_t pid, int grace_ms = 2000);

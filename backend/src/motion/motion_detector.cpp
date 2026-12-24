@@ -6,8 +6,10 @@
 #include <chrono>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 
 #include "../camera/av_utils.hpp"
+#include "live_clock.hpp"
 #include "motion_analyzer.hpp"
 
 extern "C" {
@@ -61,6 +63,19 @@ private:
     int w_ = 0, h_ = 0, format_ = -1;
     cv::Size size_;
 };
+
+// Насколько начало последнего куска эфира отстаёт от настоящего момента, с
+double live_delay(const std::string& playlist) {
+    std::ifstream f(playlist);
+    double last = 0;
+    for (std::string line; std::getline(f, line);)
+        if (line.rfind("#EXTINF:", 0) == 0) last = std::atof(line.c_str() + 8);
+    std::error_code ec;
+    const auto written = fs::last_write_time(playlist, ec);
+    if (ec) return last;
+    const double age = std::chrono::duration<double>(fs::file_time_type::clock::now() - written).count();
+    return last + std::clamp(age, 0.0, 60.0);
+}
 }  // namespace
 
 MotionDetector::MotionDetector(db::Database& db, std::string thumbnails_path)
@@ -185,26 +200,41 @@ void MotionDetector::run() {
             }
         }
 
+        // Эфир отстаёт от камеры на пару кусков, но события считаются по меткам кадров
+        const std::string live = sharing_ && sharing_->level() != ConnectionSharing::kSeparate ? live_url_provider_() : "";
+        if (!live.empty()) url = live;
+
         bool ok = false;
         const auto started = std::chrono::steady_clock::now();
+        const long long last_ms = last_camera_ms_;
         try {
-            ok = detection_session(url);
+            ok = detection_session(url, !live.empty());
         } catch (const std::exception& e) {  // OpenCV бросает cv::Exception
             spdlog::error("motion: {}", e.what());
             if (event_fn_) event_fn_("motion.ended", "{\"score\":0}");
         }
         if (ok) continue;
+        if (!live.empty()) {
+            interruptible_sleep(3);  // эфир перезапускается
+            continue;
+        }
+        if (last_camera_ms_ != last_ms) refusals_.clear();
+        else if (sharing_ && refusals_.failed(recorder_ms_())) sharing_->refused("движение");
         const bool brief = std::chrono::steady_clock::now() - started < kBriefSession;
         sub_fails = brief && camera_alive_ && camera_alive_() ? sub_fails + 1 : 0;
         interruptible_sleep(brief ? kReconnectSec : 1);
     }
 }
 
-bool MotionDetector::detection_session(const std::string& url) {
+bool MotionDetector::detection_session(const std::string& url, bool from_live) {
     AVFormatContext* in = avformat_alloc_context();
     AVDictionary* opts = nullptr;
-    av_dict_set(&opts, "rtsp_transport", "tcp", 0);
-    av_dict_set(&opts, "timeout", "10000000", 0);
+    if (from_live) {
+        av_dict_set(&opts, "live_start_index", "-1", 0);  // с самого свежего куска
+    } else {
+        av_dict_set(&opts, "rtsp_transport", "tcp", 0);
+        av_dict_set(&opts, "timeout", "10000000", 0);
+    }
 
     avx::Interrupt irq(&running_, &reload_requested_);
     in->interrupt_callback = {&avx::Interrupt::check, &irq};
@@ -212,7 +242,8 @@ bool MotionDetector::detection_session(const std::string& url) {
 
     if (avformat_open_input(&in, url.c_str(), nullptr, &opts) < 0 ||
         avformat_find_stream_info(in, nullptr) < 0) {
-        if (running_ && !reload_requested_) spdlog::warn("motion: cannot open stream");
+        // эфира может не быть несколько секунд: он перезапускается
+        if (running_ && !reload_requested_ && !from_live) spdlog::warn("motion: cannot open stream");
         av_dict_free(&opts);
         avformat_close_input(&in);
         return false;
@@ -259,6 +290,15 @@ bool MotionDetector::detection_session(const std::string& url) {
     auto last_event_end = std::chrono::steady_clock::now() - std::chrono::hours(1);
     int frame_counter = 0;
 
+    // Из эфира кадры приходят пачками по куску, поэтому время идёт по их меткам, а не
+    // по часам. Плейлист записан, когда закончился последний кусок: отсюда и начало
+    const double tb = av_q2d(in->streams[video_idx]->time_base);
+    const auto steady_sec = [] {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    LiveClock clock(steady_sec(), from_live ? live_delay(url) : 0);
+    lag_sec_ = from_live ? clock.lag() : 0;
+
     // Настройки перечитываются раз в 300 кадров: запрос на каждый кадр
     // нагружал бы и БД, и API-потоки
     load_settings();
@@ -281,7 +321,7 @@ bool MotionDetector::detection_session(const std::string& url) {
 
     // Конец события: сохранить (если длилось достаточно) и сообщить рекордеру.
     // motion.ended шлём всегда — по нему останавливается запись «по движению»
-    auto finish_event = [&]() {
+    auto finish_event = [&](std::chrono::steady_clock::time_point event_end) {
         in_event = false;
         // фактическая длительность движения (без хвоста тишины)
         const double span_sec =
@@ -290,7 +330,7 @@ bool MotionDetector::detection_session(const std::string& url) {
         if (span_sec >= settings_.min_event_sec) {
             // пауза только после настоящего события: иначе случайный блик на
             // долю секунды прятал человека, вошедшего в кадр сразу за ним
-            last_event_end = std::chrono::steady_clock::now();
+            last_event_end = event_end;
             std::string thumb_file;
             const std::string name =
                 "event_" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) +
@@ -314,7 +354,7 @@ bool MotionDetector::detection_session(const std::string& url) {
     };
 
     irq.arm_seconds(kReadTimeoutSec);
-    while (running_ && !reload_requested_) {
+    while (running_ && !reload_requested_ && stream_ok) {
         if (av_read_frame(in, pkt) < 0) {
             if (running_ && !reload_requested_) {
                 spdlog::warn("motion: stream read error");
@@ -326,6 +366,7 @@ bool MotionDetector::detection_session(const std::string& url) {
             av_packet_unref(pkt);
             continue;
         }
+        if (!from_live) last_camera_ms_ = avx::Interrupt::now_ms();
         irq.arm_seconds(kReadTimeoutSec);  // только по кадрам: звук может идти и без видео
         if (avcodec_send_packet(dec, pkt) < 0) {
             av_packet_unref(pkt);
@@ -334,6 +375,17 @@ bool MotionDetector::detection_session(const std::string& url) {
         av_packet_unref(pkt);
 
         while (avcodec_receive_frame(dec, frame) == 0) {
+            auto now = std::chrono::steady_clock::now();
+            if (from_live && frame->best_effort_timestamp != AV_NOPTS_VALUE) {  // до отсева: метки нужны все
+                if (!clock.feed(frame->best_effort_timestamp * tb, steady_sec())) {
+                    stream_ok = false;
+                    break;
+                }
+                lag_sec_ = clock.lag();
+            }
+            if (from_live)
+                now = std::chrono::steady_clock::time_point(std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                    std::chrono::duration<double>(clock.time())));
             // анализируем каждый 3-й кадр — достаточно для детекции, экономит CPU
             if (++frame_counter % 3 != 0) continue;
 
@@ -346,13 +398,14 @@ bool MotionDetector::detection_session(const std::string& url) {
             cv::Mat gray(MotionAnalyzer::kHeight, MotionAnalyzer::kWidth, CV_8UC1);
             if (!to_gray.scale(frame, gray)) continue;
             const double score = analyzer.feed(gray);  // 0..1
-            const auto now = std::chrono::steady_clock::now();
             const auto since_last = std::chrono::duration<double>(now - last_event_end).count();
 
             if (score > analyzer.start_score() && !in_event && since_last >= settings_.cooldown_sec) {
                 in_event = true;
                 event_start = now;
-                event_first_wall = std::chrono::system_clock::now();
+                event_first_wall = std::chrono::system_clock::now() -
+                                   std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                                       std::chrono::steady_clock::now() - now);
                 event_first = event_last_motion = now;
                 event_max_score = score;
                 grab_thumb();
@@ -366,7 +419,7 @@ bool MotionDetector::detection_session(const std::string& url) {
                 if (score <= analyzer.stop_score()) {
                     // тишина: закрываем событие, когда она длится >= min_event
                     const double quiet_sec = std::chrono::duration<double>(now - event_start).count();
-                    if (quiet_sec >= settings_.min_event_sec) finish_event();
+                    if (quiet_sec >= settings_.min_event_sec) finish_event(now);
                 } else {
                     // движение продолжается: обновляем таймер тишины и факт. границу
                     event_start = now;
@@ -379,7 +432,7 @@ bool MotionDetector::detection_session(const std::string& url) {
     // Сессия прервана (reload настроек / обрыв потока) при активном событии —
     // завершаем его штатно, иначе recorder в режиме "по движению" останется
     // в записи навсегда (motion.ended не дойдёт).
-    if (in_event) finish_event();
+    if (in_event) finish_event(std::chrono::steady_clock::now());
 
     av_packet_free(&pkt);
     av_frame_free(&frame);

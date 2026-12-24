@@ -13,6 +13,7 @@
 #include <string>
 #include <thread>
 
+#include "../camera/connection_sharing.hpp"
 #include "../db/database.hpp"
 
 class MotionDetector {
@@ -35,6 +36,17 @@ public:
     }
     // true — камера сейчас точно отдаёт поток (данные получает рекордер)
     void set_camera_alive(std::function<bool()> fn) { camera_alive_ = std::move(fn); }
+    // Камера не пускает третье подключение: движение ищется в готовом эфире.
+    // live — адрес плейлиста или пусто, если эфира сейчас быть не может
+    void set_sharing(ConnectionSharing* sharing, std::function<long long()> recorder_ms, UrlProvider live) {
+        sharing_ = sharing;
+        recorder_ms_ = std::move(recorder_ms);
+        live_url_provider_ = std::move(live);
+    }
+    // Когда пришёл последний кадр прямо от камеры (steady-часы, мс)
+    long long last_camera_ms() const { return last_camera_ms_; }
+    // На сколько секунд движение видно позже, чем оно было: эфир приходит кусками
+    double lag_sec() const { return lag_sec_; }
 
     void start();
     void stop();
@@ -44,7 +56,7 @@ public:
 
 private:
     void run();
-    bool detection_session(const std::string& url);
+    bool detection_session(const std::string& url, bool from_live);
     std::string url_from(const UrlProvider& provider);
     void interruptible_sleep(int seconds);
 
@@ -72,7 +84,12 @@ private:
     std::deque<Event> pending_;  // ещё не попавшие в БД
 
     EventFn event_fn_;
-    UrlProvider url_provider_, main_url_provider_;
+    UrlProvider url_provider_, main_url_provider_, live_url_provider_;
+    ConnectionSharing* sharing_ = nullptr;
+    std::function<long long()> recorder_ms_;
+    RefusalCounter refusals_;  // только поток run()
+    std::atomic<long long> last_camera_ms_{0};
+    std::atomic<double> lag_sec_{0};
     std::function<bool()> camera_alive_;
 
     std::atomic<bool> running_{false};

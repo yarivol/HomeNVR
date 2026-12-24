@@ -28,6 +28,10 @@
 #include "exporter/exporter.hpp"
 #include "ws/ws_hub.hpp"
 
+extern "C" {
+#include <libavutil/log.h>
+}
+
 int main() {
     // Конфигурация (нужна до настройки логирования — путь к логам)
     const Config cfg = Config::from_env();
@@ -59,6 +63,7 @@ int main() {
     }
     spdlog::set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] %v");
     spdlog::info("HomeNVR backend starting");
+    av_log_set_level(AV_LOG_WARNING);  // иначе строка в лог на каждый кусок эфира
 
     if (cfg.database_url.empty()) {
         spdlog::error("DATABASE_URL is not set");
@@ -136,11 +141,12 @@ int main() {
         ws_hub.broadcast(event, payload);
     });
     recorder.set_url_provider(main_rtsp_url);
-    recorder.start();
+
+    // Подключений камера может дать меньше, чем нам нужно: тогда они объединяются
+    ConnectionSharing sharing;
 
     cam.set_url_provider([camera_url] { return camera_url(false); });
     cam.set_alive_check([&recorder] { return recorder.receiving(); });
-    cam.start();
 
     // Хранилище (Phase 3): circular overwrite, предупреждения о заполнении,
     // чистка событий/thumbnails старше архива и устаревших HLS-сессий
@@ -159,7 +165,6 @@ int main() {
     motion.set_url_provider(sub_rtsp_url);
     motion.set_main_url_provider(main_rtsp_url);
     motion.set_camera_alive([&recorder] { return recorder.receiving(); });
-    motion.start();
 
     // Live HLS (Phase 5): ffmpeg RTSP→HLS под супервизором
     LiveStream live(cfg.live_path);
@@ -167,6 +172,20 @@ int main() {
     live.set_main_url_provider(main_rtsp_url);
     live.set_camera_alive([&recorder] { return recorder.receiving(); });
     live.set_audio_steady([&recorder] { return recorder.audio_steady_sec(); });
+
+    recorder.set_sharing(&sharing, [&motion, &live] { return std::max(motion.last_camera_ms(), live.last_camera_ms()); },
+                         [&motion] { return motion.lag_sec(); });
+    motion.set_sharing(&sharing, [&recorder] { return recorder.last_packet_ms(); },
+                       [&live] { return live.unplayable_codec().empty() ? live.playlist() : ""; });
+    live.set_sharing(&sharing, {&recorder.tap(), [&recorder] { return recorder.video_codec(); },
+                                [&recorder] { return recorder.last_packet_ms(); }});
+    sharing.set_on_change([&motion, &live, &sharing] {
+        motion.reload();
+        if (sharing.level() != ConnectionSharing::kMotionFromLive) live.reload();
+    });
+    recorder.start();  // первым: запись важнее всего, а мест у камеры может не хватить
+    cam.start();
+    motion.start();
     live.start();
 
     // Экспорт MP4 (Phase 5): очередь задач, stream copy
@@ -178,6 +197,7 @@ int main() {
 
     const std::function<void()> reload_streams = [&] {
         cam.reload();  // первым: снимает запрет после неверного пароля
+        sharing.reset();
         recorder.reload();
         motion.reload();
         live.reload();

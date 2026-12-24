@@ -227,7 +227,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
     // мастер первого запуска, пока пользователей ещё нет — ТЗ §73.5).
     // body: {ip, onvif_port, username, password?, rtsp_url?, rtsp_sub_url?}
     CROW_ROUTE(app, "/api/camera/test").methods(crow::HTTPMethod::POST)(
-        [&db, &key_hex](const crow::request& req) {
+        [&db, &key_hex, &cam](const crow::request& req) {
             const bool first_run = db.tx([](pqxx::work& w) {
                 return w.exec("SELECT 1 FROM users LIMIT 1").empty();
             });
@@ -281,19 +281,23 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
 
             // 2. RTSP: указанный адрес, иначе сохранённый (с него идёт запись, его и
             // надо проверить), а если адрес камеры в форме новый, то найденный
-            if (same_camera && rtsp_url.empty()) rtsp_url = saved_url(db, key_hex, false);
+            const std::string recorded = same_camera ? saved_url(db, key_hex, false) : "";
+            if (rtsp_url.empty()) rtsp_url = recorded;
             if (same_camera && sub_url.empty()) sub_url = saved_url(db, key_hex, true);
             if (rtsp_url.empty() && found.main) rtsp_url = found.main->url;
             if (!rtsp_url.empty()) {
                 std::string codec;
                 bool rejected = false;
-                const bool ok = rtsp::probe(rtsp::with_credentials(rtsp_url, c.user, c.pass), 10, nullptr, &codec, &rejected);
+                bool ok = rtsp::probe(rtsp::with_credentials(rtsp_url, c.user, c.pass), 10, nullptr, &codec, &rejected);
+                // Камера не пустила лишнее подключение, но этот самый поток сейчас пишется
+                const bool recording = !ok && !rejected && rtsp_url == recorded && cam.state_str() == "connected";
+                ok = ok || recording;
                 res["rtsp"]["ok"] = ok;
                 res["rtsp"]["rejected"] = rejected;
-                if (ok && !media::browser_plays(codec)) res["rtsp"]["unplayable_codec"] = media::codec_title(codec);
+                if (ok && !recording && !media::browser_plays(codec)) res["rtsp"]["unplayable_codec"] = media::codec_title(codec);
                 if (!ok) res["rtsp"]["error"] = "Не удалось подключиться к потоку";
                 // без второго потока всё работает с основного, но знать об этом надо
-                if (ok && !sub_url.empty())
+                if (ok && !recording && !sub_url.empty())
                     res["rtsp_sub"]["ok"] = rtsp::probe(rtsp::with_credentials(sub_url, c.user, c.pass));
             }
             return crow::response(200, res);
