@@ -256,7 +256,7 @@ int main() {
     api::register_camera_routes(app, db, key_hex, cam, live, reload_streams);
     api::register_storage_routes(app, db, storage, recorder);
     api::register_events_routes(app, db, cfg.thumbnails_path);
-    api::register_stream_routes(app, db, exporter, cfg.live_path, cfg.hls_path,
+    api::register_stream_routes(app, db, exporter, recorder, cfg.live_path, cfg.hls_path,
                                 cfg.recordings_path);
     api::register_admin_routes(app, db, motion, recorder, cfg.logs_path);
 

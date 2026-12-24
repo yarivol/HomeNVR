@@ -48,10 +48,22 @@ public:
 
     // Диск не принимает видео. Сыплющийся диск выдаёт себя только здесь: запись в файл
     // проходит, потому что идёт в память, а ошибка появляется при сбросе
-    bool failed() const { return failed_; }
+    bool failed() const { return failed_ || stuck(); }
+
+    // Диск висит: отваливающийся USB-диск не возвращает ошибку, а просто не отвечает.
+    // Обычному диску, даже сонному, на раскрутку хватает 10-15 с
+    bool stuck() const {
+        const long long since = busy_since_ms_;
+        return since != 0 && now_ms() - since > kStuckMs;
+    }
     void mark_failed() { set_failed(true); }
 
 private:
+    static long long now_ms() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
     void set_failed(bool failed) {
         if (failed_.exchange(failed) == failed) return;
         if (failed) spdlog::error("recorder: диск с архивом не принимает файлы");
@@ -81,6 +93,7 @@ private:
             const int current = fd_;  // закрывает файлы только этот поток
             const bool stop = stop_;
             lock.unlock();
+            busy_since_ms_ = now_ms();
             for (const int fd : done) {
                 if (!sync(fd)) set_failed(true);
                 ::close(fd);
@@ -92,12 +105,15 @@ private:
                 probed_ = now;
                 probe();
             }
+            if (stuck()) spdlog::error("recorder: диск с архивом не отвечал {} с", (now_ms() - busy_since_ms_) / 1000);
+            busy_since_ms_ = 0;
             if (stop) return;
             lock.lock();
         }
     }
 
     static constexpr std::chrono::seconds kProbe{300}, kProbeFailed{10};
+    static constexpr long long kStuckMs = 20'000;
 
     std::string dir_;
     // при запуске проверяем сразу (ноль не годится: монотонные часы идут от включения)
@@ -108,5 +124,6 @@ private:
     std::vector<int> done_;
     bool stop_ = false;
     std::atomic<bool> failed_{false};
+    std::atomic<long long> busy_since_ms_{0};  // 0: с диском сейчас не работаем
     std::thread thread_;  // последним: стартует, когда остальное уже готово
 };

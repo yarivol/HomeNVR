@@ -16,6 +16,7 @@
 #include "../exporter/exporter.hpp"
 #include "../media/archive_range.hpp"
 #include "../media/codecs.hpp"
+#include "../recorder/segment_recorder.hpp"
 #include "common.hpp"
 
 namespace api {
@@ -78,7 +79,7 @@ std::string random_token() {
 }  // namespace
 
 void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& exporter,
-                            const std::string& live_path, const std::string& hls_path,
+                            const SegmentRecorder& recorder, const std::string& live_path, const std::string& hls_path,
                             const std::string& recordings_path) {
     // GET /stream/live/<file> — live HLS (index.m3u8 + сегменты)
     CROW_ROUTE(app, "/stream/live/<string>")
@@ -142,7 +143,7 @@ void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& ex
     // next — с какого момента просить следующий кусок, если период оборван
     // сменой формата (кодек, разрешение, звук)
     CROW_ROUTE(app, "/api/archive/session").methods(crow::HTTPMethod::POST)(
-        [&db, &hls_path, &recordings_path](const crow::request& req) {
+        [&db, &hls_path, &recordings_path, &recorder](const crow::request& req) {
             if (!auth::require_user(req, db)) return json_error(401, "Нет авторизации");
 
             const auto body = json_object(req);
@@ -156,6 +157,10 @@ void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& ex
             } catch (const std::exception&) {
                 return json_error(400, "Некорректные данные");
             }
+
+            // потоков для запросов всего несколько: зависни они на диске, встал бы весь сайт
+            if (recorder.disk_stuck())
+                return json_error(503, "Диск с архивом не отвечает, проверьте, исправен ли он");
 
             media::ArchiveRange range;
             try {

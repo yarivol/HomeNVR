@@ -44,6 +44,9 @@ public:
     // Диск есть, но видео на него не пишется: сломан или перешёл в «только чтение»
     bool disk_failed() const { return !no_space_ && writer_.disk_failed(); }
 
+    // Диск не отвечает: любое обращение к архиву зависло бы вместе с ним
+    bool disk_stuck() const { return writer_.disk_stuck(); }
+
 private:
     enum State { kStopped, kRunning, kError, kArmed };
 

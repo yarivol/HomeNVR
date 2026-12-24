@@ -31,6 +31,7 @@ void register_storage_routes(crow::SimpleApp& app, db::Database& db, StorageMana
 void register_events_routes(crow::SimpleApp& app, db::Database& db,
                             const std::string& thumbnails_path);
 void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& exporter,
+                            const SegmentRecorder& recorder,
                             const std::string& live_path, const std::string& hls_path,
                             const std::string& recordings_path);
 void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetector& motion,
