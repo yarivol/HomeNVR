@@ -13,3 +13,9 @@ services:
       RTSP_HOST: camera
     volumes:
       - ./tests/e2e/onvif_camera.py:/onvif_camera.py:ro
+  mic:
+    image: python:3.13-alpine
+    container_name: homenvr-test-mic
+    command: python -u /mic.py
+    volumes:
+      - ./tests/e2e/mic.py:/mic.py:ro

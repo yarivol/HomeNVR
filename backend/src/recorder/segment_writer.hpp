@@ -53,6 +53,7 @@ private:
     bool save(Meta& m);     // INSERT/UPDATE; false — БД недоступна
     void retry_pending();   // БД ожила — дописываем накопившееся
     bool write_out(AVPacket* pkt, int out_index);
+    bool write_audio(AVPacket* pkt);  // пакет от перекодировщика
     void free_output();
 
     db::Database& db_;

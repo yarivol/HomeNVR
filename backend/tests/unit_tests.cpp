@@ -21,6 +21,7 @@
 #include "../src/common/process.hpp"
 #include "../src/media/archive_range.hpp"
 #include "../src/motion/motion_analyzer.hpp"
+#include "../src/recorder/audio_transcoder.hpp"
 #include "../src/recorder/dts_smoother.hpp"
 
 namespace {
@@ -368,6 +369,50 @@ void test_onvif_vendors() {
     }
 }
 
+// Дорожка звука обязана быть без дыр от начала до конца видео, что бы ни слала камера
+void test_audio_gaps() {
+    struct Result { double from = -1, to = 0, hole = 0; };
+    // звук идёт в указанные промежутки (с), видео идёт ровно до video_sec
+    const auto run = [](std::vector<std::pair<double, double>> sound, double video_sec) {
+        AVCodecParameters* par = avcodec_parameters_alloc();
+        par->codec_type = AVMEDIA_TYPE_AUDIO;
+        par->codec_id = AV_CODEC_ID_PCM_ALAW;
+        par->sample_rate = 8000;
+        av_channel_layout_default(&par->ch_layout, 1);
+        AudioTranscoder t;
+        CHECK(t.init(par));
+        avcodec_parameters_free(&par);
+        Result r;
+        const auto sink = [&](AVPacket* p) {
+            const double at = p->pts * av_q2d(t.time_base()), len = 1024 * av_q2d(t.time_base());
+            if (at < 0) return;
+            if (r.from < 0) r.from = at;
+            else r.hole = std::max(r.hole, std::abs(at - r.to));
+            r.to = at + len;
+        };
+        AVPacket* pkt = av_packet_alloc();
+        for (int ms = 0; ms < video_sec * 1000; ms += 20) {
+            for (const auto& [a, b] : sound)
+                if (ms >= a * 1000 && ms < b * 1000 && av_new_packet(pkt, 160) == 0) {
+                    std::fill_n(pkt->data, 160, 0xD5);
+                    t.push(pkt, ms * 1000LL, sink);
+                    av_packet_unref(pkt);
+                }
+            if (ms % 40 == 0) t.keep_up(ms * 1000LL, sink);
+        }
+        av_packet_free(&pkt);
+        t.finish(static_cast<std::int64_t>(video_sec * 1e6), sink);
+        return r;
+    };
+    for (const auto& sound : std::vector<std::vector<std::pair<double, double>>>{
+             {{0, 20}}, {}, {{0, 5}}, {{12, 20}}, {{0, 3}, {4, 6}, {13, 14}}}) {
+        const auto r = run(sound, 20);
+        CHECK(r.from >= 0 && r.from < 0.05);
+        CHECK(r.hole < 0.001);
+        CHECK(std::abs(r.to - 20) < 0.1);
+    }
+}
+
 void test_dts() {
     // ровный поток не меняется
     DtsSmoother even(90000);
@@ -487,6 +532,7 @@ int main() {
     test_rtsp();
     test_onvif_profiles();
     test_onvif_vendors();
+    test_audio_gaps();
     test_dts();
     test_probe_file();
     test_crypto();

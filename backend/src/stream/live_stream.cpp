@@ -17,6 +17,10 @@
 #include "../common/process.hpp"
 #include "../media/codecs.hpp"
 
+extern "C" {
+#include <libavformat/avformat.h>
+}
+
 namespace fs = std::filesystem;
 
 namespace {
@@ -28,13 +32,46 @@ constexpr double kStaleMinSec = 25, kStaleMaxSec = 60;
 // таких кусков не бывает: камера перевела часы
 constexpr double kMaxSegmentSec = 120;
 
-// Самый длинный кусок в плейлисте, с
-double longest_segment(const fs::path& playlist) {
-    std::ifstream in(playlist);
-    double longest = 0;
-    for (std::string line; std::getline(in, line);)
-        if (line.rfind("#EXTINF:", 0) == 0) longest = std::max(longest, std::atof(line.c_str() + 8));
-    return longest;
+// Столько эфира без звука — и плеер, которому звук обещан, уже замер
+constexpr double kAudioLostSec = 4;
+// Звук вернулся насовсем, а не мелькнул: ради него эфир прервётся на несколько секунд
+constexpr double kAudioBackSec = 60;
+
+struct Playlist {
+    double longest = 0;  // самый длинный кусок, с
+    double last = 0;     // последний кусок, с
+    std::string last_file;
+};
+
+Playlist read_playlist(const fs::path& path) {
+    std::ifstream in(path);
+    Playlist p;
+    for (std::string line; std::getline(in, line);) {
+        if (line.rfind("#EXTINF:", 0) == 0) {
+            p.last = std::atof(line.c_str() + 8);
+            p.longest = std::max(p.longest, p.last);
+        } else if (!line.empty() && line[0] != '#') {
+            p.last_file = line;
+        }
+    }
+    return p;
+}
+
+// Есть ли в куске эфира звук. Не прочитался — считаем, что есть
+bool has_sound(const fs::path& dir, const std::string& file) {
+    std::string url = (dir / file).generic_string();
+    if (fs::path(file).extension() == ".m4s") url = "concat:" + (dir / "init.mp4").generic_string() + "|" + url;
+    AVFormatContext* ctx = nullptr;
+    if (avformat_open_input(&ctx, url.c_str(), nullptr, nullptr) < 0) return true;
+    bool found = false;
+    AVPacket* pkt = av_packet_alloc();
+    while (!found && av_read_frame(ctx, pkt) >= 0) {
+        found = ctx->streams[pkt->stream_index]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
+        av_packet_unref(pkt);
+    }
+    av_packet_free(&pkt);
+    avformat_close_input(&ctx);
+    return found;
 }
 }  // namespace
 
@@ -85,7 +122,7 @@ void LiveStream::clean_output() {
     }
 }
 
-double LiveStream::run_ffmpeg(const std::string& url, bool with_audio, bool hevc) {
+double LiveStream::run_ffmpeg(const std::string& url, rtsp::Audio audio, bool hevc) {
     int fds[2];
     if (pipe2(fds, O_CLOEXEC) != 0) return 0;
     fcntl(fds[0], F_SETFL, O_NONBLOCK);
@@ -95,11 +132,14 @@ double LiveStream::run_ffmpeg(const std::string& url, bool with_audio, bool hevc
     std::vector<std::string> args = {
         "ffmpeg", "-loglevel", "error", "-rtsp_transport", "tcp",
         "-timeout", "15000000", "-i", url, "-map", "0:v:0", "-c:v", "copy"};
+    const bool with_audio = audio == rtsp::Audio::Playing;
     if (with_audio) {
         // камеры почти всегда отдают G.711 — браузер его в HLS не играет.
         // Кодирование моно-звука в AAC почти бесплатно по CPU.
         for (const char* a : {"-map", "0:a:0?", "-c:a", "aac", "-ar", "44100", "-b:a", "64k"})
             args.emplace_back(a);
+        // звук пропал — видео ждёт его не 10 с, а 3
+        args.insert(args.end(), {"-max_interleave_delta", "3000000"});
     }
     // H.265 Safari играет только в fMP4 и с меткой hvc1
     if (hevc)
@@ -128,6 +168,7 @@ double LiveStream::run_ffmpeg(const std::string& url, bool with_audio, bool hevc
     fs::file_time_type seen{};
     auto changed = started;
     double stale_sec = kStaleMaxSec;  // первого кадра можно ждать долго
+    double silent_sec = 0;
     while (running_ && !reload_requested_) {
         int status = 0;
         const pid_t r = waitpid(pid, &status, WNOHANG);
@@ -142,16 +183,33 @@ double LiveStream::run_ffmpeg(const std::string& url, bool with_audio, bool hevc
         if (!ec && written != seen) {
             seen = written;
             changed = now;
-            const double longest = longest_segment(playlist);
-            if (longest > kMaxSegmentSec) {
+            const Playlist list = read_playlist(playlist);
+            if (list.longest > kMaxSegmentSec) {
                 fs::remove(playlist, ec);  // плеер, поверив ему, часами не спросит следующий
                 spdlog::warn("live: скачок времени камеры, переподключаемся");
                 break;
             }
-            stale_sec = std::clamp(3 * longest, kStaleMinSec, kStaleMaxSec);
+            stale_sec = std::clamp(3 * list.longest, kStaleMinSec, kStaleMaxSec);
+            if (with_audio) {
+                silent_sec = has_sound(live_path_, list.last_file) ? 0 : silent_sec + list.last;
+                if (silent_sec >= kAudioLostSec) {
+                    spdlog::warn("live: у камеры пропал звук, показываем без него");
+                    audio_lost_ = true;
+                    break;
+                }
+            }
         } else if (now - changed > std::chrono::duration<double>(stale_sec)) {
             spdlog::warn("live: видео не поступает, переподключаемся");
             break;
+        }
+        if (audio == rtsp::Audio::Silent && audio_steady_) {
+            // звук, который появился уже после запуска: иначе он давно был бы в эфире
+            const double steady = audio_steady_();
+            if (steady >= kAudioBackSec && steady < std::chrono::duration<double>(now - started).count()) {
+                spdlog::info("live: звук у камеры вернулся");
+                audio_lost_ = false;
+                break;
+            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
@@ -162,8 +220,8 @@ double LiveStream::run_ffmpeg(const std::string& url, bool with_audio, bool hevc
     return alive_sec;
 }
 
-bool LiveStream::pick_source(std::string& url, std::string& codec) {
-    bool seen = rtsp::probe(url, 10, &running_, &codec);
+bool LiveStream::pick_source(std::string& url, std::string& codec, rtsp::Audio& audio) {
+    bool seen = rtsp::probe(url, 10, &running_, &codec, nullptr, &audio);
     if (seen) sub_fails_ = 0;
     else if (camera_alive_ && camera_alive_()) ++sub_fails_;
 
@@ -172,7 +230,7 @@ bool LiveStream::pick_source(std::string& url, std::string& codec) {
         if (!main.empty() && main != url) {
             spdlog::warn("live: суб-поток {}, показываем основной", seen ? "в формате " + codec : "не открывается");
             url = main;
-            seen = rtsp::probe(url, 10, &running_, &codec);
+            seen = rtsp::probe(url, 10, &running_, &codec, nullptr, &audio);
         }
     }
     if (!seen) return false;
@@ -189,6 +247,7 @@ void LiveStream::run() {
     while (running_) {
         if (reload_requested_.exchange(false)) {  // могла смениться камера
             with_audio = true;
+            audio_lost_ = false;
             sub_fails_ = 0;
             std::lock_guard lock(mutex_);
             unplayable_codec_.clear();
@@ -202,13 +261,20 @@ void LiveStream::run() {
 
         clean_output();
         std::string codec;
-        if (!pick_source(url, codec)) {
+        auto audio = rtsp::Audio::None;
+        if (!pick_source(url, codec, audio)) {
             interruptible_sleep(5);
             continue;
         }
-        const double alive_sec = run_ffmpeg(url, with_audio, codec == "hevc");
+        // объявленный, но молчащий звук ffmpeg ждал бы вечно, и эфира не было бы совсем
+        if (!with_audio) audio = rtsp::Audio::None;
+        if (audio_lost_ && audio == rtsp::Audio::Playing) audio = rtsp::Audio::Silent;  // звук мигает
+        const bool was_lost = audio_lost_;
+        const double alive_sec = run_ffmpeg(url, audio, codec == "hevc");
         clean_output();
         if (!running_ || reload_requested_) continue;
+
+        if (audio_lost_ != was_lost) continue;  // сами перезапускаем: со звуком или без
 
         // камера жива, а ffmpeg упал сразу — скорее всего не переварил звук:
         // пробуем без него. Если камера просто недоступна — звук не отключаем.

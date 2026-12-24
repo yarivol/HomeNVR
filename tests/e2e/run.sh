@@ -182,6 +182,31 @@ check "эфир не показывает застывшие секунды" unt
 api -X POST $BASE/api/camera/autodetect -d '{}' >/dev/null
 check "обычная камера снова пишется" until_ok 60 status_is recording running
 
+echo "=== у камеры выключают и включают микрофон"
+mic_live() { # mic_live <1|0>: есть ли звук в последнем куске эфира
+  local n=$(back sh -c 'ffprobe -v error -count_packets -select_streams a -show_entries stream=nb_read_packets -of csv=p=0 "$(ls -t /data/live/*.ts | head -1)"' | grep -cE '^[1-9]')
+  [ "$([ "$n" -gt 0 ] && echo 1 || echo 0)" = "$1" ] && code_is /stream/live/index.m3u8 200
+}
+T0=$(date -u +%FT%TZ)
+api -X PATCH $BASE/api/camera -d '{"rtsp_url":"rtsp://mic:8554/main","rtsp_sub_url":""}' >/dev/null
+sleep 5
+check "микрофон выключен: эфир есть" until_ok 40 mic_live 0
+sleep 5
+docker exec homenvr-test-mic rm /tmp/mute
+check "микрофон включили: звук в эфире появился сам" until_ok 100 mic_live 1
+docker exec homenvr-test-mic touch /tmp/mute
+check "выключили на ходу: эфир продолжается без звука" until_ok 40 mic_live 0
+api -X POST $BASE/api/camera/autodetect -d '{}' >/dev/null
+sleep 5
+# дыра в звуке длиннее десятой секунды: на ней браузер останавливает и видео
+holes() { for f in $(sql "SELECT file_path FROM recordings WHERE ended_at IS NOT NULL AND started_at > '$T0' AND ended_at - started_at > interval '5 s'"); do
+  back ffprobe -v error -select_streams a -show_entries packet=pts_time -of csv=p=0 "/data/recordings/$f" |
+    tr -d , | awk 'NR > 1 && $1 - p > 0.1 { print "дыра", p } { p = $1 } END { if (NR < 100) print "звука нет" }'
+done; }
+check "в архиве звук без дыр, вместо пауз тишина" test -z "$(holes)"
+check "и файлы за это время есть" sql_ge "SELECT count(*) FROM recordings WHERE ended_at IS NOT NULL AND started_at > '$T0'" 2
+check "обычная камера снова пишется" until_ok 60 status_is recording running
+
 echo "=== неверный пароль камеры"
 SINCE=$(date -u +%FT%TZ)
 api -X PATCH $BASE/api/camera -d '{"password":"не тот"}' >/dev/null

@@ -51,7 +51,7 @@ backend/
     │                     # с часов камеры), discovery (поиск потоков), RTSP probe (libavformat),
     │                     # CameraManager: state machine + exponential backoff reconnect (ТЗ §57)
     ├── recorder/         # SegmentRecorder (чтение потока, режимы) + SegmentWriter (файл и
-    │                     # строка в БД) + AudioTranscoder (G.711 → AAC: MP4 не умеет G.711).
+    │                     # строка в БД) + AudioTranscoder (любой звук → AAC, паузы → тишина).
     │                     # RTSP → MP4 сегменты 5 мин, stream copy,
     │                     # ротация на кейфрейме, fMP4 (файл читаем даже при обрыве), metadata в БД.
     │                     # Режимы записи (ТЗ §18): continuous (всегда) | motion (pre-buffer

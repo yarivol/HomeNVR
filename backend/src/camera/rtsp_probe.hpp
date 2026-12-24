@@ -5,14 +5,17 @@
 
 namespace rtsp {
 
+enum class Audio { None, Silent, Playing };
+
 // Пытается открыть RTSP-поток и прочитать несколько кадров.
 // timeout_sec — таймаут подключения (TCP).
 // Возвращает true, если поток открылся и удалось получить видеопакет.
 // keep_running — прервать проверку, как только флаг станет false.
 // codec — сюда записать название видеокодека (h264, hevc).
+// audio — есть ли звук на самом деле: бывает, что он объявлен, а микрофон выключен.
 // rejected — камера ответила, но логин или пароль ей не подошёл.
 bool probe(const std::string& url, int timeout_sec = 10,
            const std::atomic<bool>* keep_running = nullptr, std::string* codec = nullptr,
-           bool* rejected = nullptr);
+           bool* rejected = nullptr, Audio* audio = nullptr);
 
 }  // namespace rtsp

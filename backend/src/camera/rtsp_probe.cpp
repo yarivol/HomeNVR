@@ -2,6 +2,8 @@
 
 #include <spdlog/spdlog.h>
 
+#include <chrono>
+
 #include "av_utils.hpp"
 
 extern "C" {
@@ -12,9 +14,14 @@ extern "C" {
 
 namespace rtsp {
 
+namespace {
+// столько после первого кадра ждём объявленный звук
+constexpr auto kAudioWait = std::chrono::seconds(3);
+}  // namespace
+
 // URL содержит credentials — никогда не логируем его (ТЗ §58)
 bool probe(const std::string& url, int timeout_sec, const std::atomic<bool>* keep_running,
-           std::string* codec, bool* rejected) {
+           std::string* codec, bool* rejected, Audio* audio) {
     AVFormatContext* fmt = avformat_alloc_context();
     if (!fmt) return false;
 
@@ -29,18 +36,27 @@ bool probe(const std::string& url, int timeout_sec, const std::atomic<bool>* kee
     fmt->interrupt_callback = {&avx::Interrupt::check, &irq};
     irq.arm_seconds(timeout_sec + 5);
 
-    bool ok = false;
+    bool ok = false, heard = false;
+    if (audio) *audio = Audio::None;
     const int rc = avformat_open_input(&fmt, url.c_str(), nullptr, &opts);
     const bool denied = rc == AVERROR_HTTP_UNAUTHORIZED || rc == AVERROR_HTTP_FORBIDDEN;
     if (rejected) *rejected = denied;
     if (rc == 0) {
         if (avformat_find_stream_info(fmt, nullptr) >= 0) {
             AVPacket* pkt = av_packet_alloc();
+            bool has_audio = false;
+            for (unsigned i = 0; i < fmt->nb_streams; ++i)
+                has_audio |= fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
+            const bool want_audio = audio && has_audio;
+            std::chrono::steady_clock::time_point first_frame;
             // ждём первый видеопакет, пока не выйдет время. Считать пакеты нельзя:
             // звук шлёт их по 50 в секунду, а кадр бывает и один в секунду
-            while (!ok && av_read_frame(fmt, pkt) >= 0) {
+            while ((!ok || (want_audio && !heard && std::chrono::steady_clock::now() - first_frame < kAudioWait)) &&
+                   av_read_frame(fmt, pkt) >= 0) {
                 const auto* par = fmt->streams[pkt->stream_index]->codecpar;
-                if (par->codec_type == AVMEDIA_TYPE_VIDEO) {
+                if (par->codec_type == AVMEDIA_TYPE_AUDIO) heard = true;
+                if (par->codec_type == AVMEDIA_TYPE_VIDEO && !ok) {
+                    first_frame = std::chrono::steady_clock::now();
                     spdlog::debug("rtsp probe ok: {}x{}, codec_id={}",
                                  par->width, par->height, static_cast<int>(par->codec_id));
                     if (codec) *codec = avcodec_get_name(par->codec_id);
@@ -49,6 +65,7 @@ bool probe(const std::string& url, int timeout_sec, const std::atomic<bool>* kee
                 av_packet_unref(pkt);
             }
             av_packet_free(&pkt);
+            if (want_audio) *audio = heard ? Audio::Playing : Audio::Silent;
         } else {
             spdlog::warn("rtsp probe: no stream info");
         }

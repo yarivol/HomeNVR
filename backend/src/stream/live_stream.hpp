@@ -8,6 +8,8 @@
 #include <string>
 #include <thread>
 
+#include "../camera/rtsp_probe.hpp"
+
 class LiveStream {
 public:
     using UrlProvider = std::function<std::string()>;
@@ -34,6 +36,9 @@ public:
     // true — камера сейчас точно отдаёт поток (данные получает рекордер)
     void set_camera_alive(std::function<bool()> fn) { camera_alive_ = std::move(fn); }
 
+    // Сколько секунд подряд камера отдаёт звук (слышит рекордер); 0 — не отдаёт
+    void set_audio_steady(std::function<double()> fn) { audio_steady_ = std::move(fn); }
+
     void start();
     void stop();
     void reload();
@@ -41,19 +46,21 @@ public:
 private:
     void run();
     // Один запуск ffmpeg: от старта до выхода/остановки. Возвращает время жизни, сек.
-    double run_ffmpeg(const std::string& url, bool with_audio, bool hevc);
+    double run_ffmpeg(const std::string& url, rtsp::Audio audio, bool hevc);
     void clean_output();
     void interruptible_sleep(int seconds);
     std::string url_from(const UrlProvider& provider);
     // Открывает камеру и выбирает поток для показа. false — показывать нечего
-    bool pick_source(std::string& url, std::string& codec);
+    bool pick_source(std::string& url, std::string& codec, rtsp::Audio& audio);
 
     std::string live_path_;
     UrlProvider url_provider_, main_url_provider_;
     std::string unplayable_codec_;
     int sub_fails_ = 0;  // только поток run()
     long long next_number_ = 0;  // номер первого куска при следующем запуске
+    bool audio_lost_ = false;    // звук пропал на ходу; только поток run()
     std::function<bool()> camera_alive_;
+    std::function<double()> audio_steady_;
 
     std::atomic<bool> running_{false};
     std::atomic<bool> reload_requested_{false};

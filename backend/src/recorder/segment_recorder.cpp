@@ -22,6 +22,7 @@ constexpr auto kStableSession = std::chrono::seconds(60);
 constexpr int kOpenTimeoutSec = 20;
 constexpr int kReadTimeoutSec = 30;
 constexpr long long kAliveMs = 10'000;
+constexpr long long kAudioGapMs = 5'000;
 // страховка pre-buffer при немонотонных pts (6000 пакетов ≈ 100+ с видео)
 constexpr size_t kPrebufMaxPackets = 6000;
 // Детектор молчит весь cooldown после события; запись держим чуть дольше,
@@ -149,6 +150,11 @@ std::string SegmentRecorder::state_str() const {
 bool SegmentRecorder::receiving() const {
     const long long last = last_packet_ms_.load();
     return last > 0 && avx::Interrupt::now_ms() - last < kAliveMs;
+}
+
+double SegmentRecorder::audio_steady_sec() const {
+    const long long now = avx::Interrupt::now_ms();
+    return now - last_audio_ms_ > kAudioGapMs ? 0 : static_cast<double>(now - audio_since_ms_) / 1000;
 }
 
 void SegmentRecorder::start() {
@@ -317,7 +323,12 @@ bool SegmentRecorder::record_session(const std::string& url, bool by_motion) {
                 prebuf.clear();
             }
             last_video_sec = sec;
-        } else if (last_video_sec >= 0 && std::abs(sec - last_video_sec) > kMaxJumpSec) {
+        } else {
+            const long long now = avx::Interrupt::now_ms();
+            if (now - last_audio_ms_ > kAudioGapMs) audio_since_ms_ = now;
+            last_audio_ms_ = now;
+        }
+        if (!is_video && last_video_sec >= 0 && std::abs(sec - last_video_sec) > kMaxJumpSec) {
             // Камера перевела часы, и звук узнал об этом раньше видео. Разрыв в часы внутри
             // файла роняет весь процесс: в mp4-мультиплексоре ffmpeg на это стоит assert
             continue;

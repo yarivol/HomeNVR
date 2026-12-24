@@ -73,11 +73,6 @@ std::string make_segment_path(db::Database& db, const std::string& root) {
     }
 }
 
-// MP4 умеет этот кодек как есть?
-bool fits_mp4(const AVOutputFormat* fmt, AVCodecID id) {
-    return avformat_query_codec(fmt, id, FF_COMPLIANCE_NORMAL) == 1;
-}
-
 }  // namespace
 
 SegmentWriter::SegmentWriter(db::Database& db, std::string recordings_path)
@@ -140,26 +135,20 @@ bool SegmentWriter::open(AVFormatContext* in, int video_idx, int audio_idx, doub
 
     if (audio_idx >= 0) {
         const auto* apar = in->streams[audio_idx]->codecpar;
-        if (!fits_mp4(out_->oformat, apar->codec_id)) {
-            audio_ = std::make_unique<AudioTranscoder>();
-            if (!audio_->init(apar)) {
-                spdlog::warn("recorder: звук {} не поддерживается, пишем без звука",
-                             avcodec_get_name(apar->codec_id));
-                audio_.reset();
-                audio_idx_ = -1;
-            }
-        }
-        if (audio_idx_ >= 0) {
+        // AAC тоже перекодируется, хотя mp4 его умеет: только так паузы заполняются тишиной
+        audio_ = std::make_unique<AudioTranscoder>();
+        if (!audio_->init(apar)) {
+            spdlog::warn("recorder: звук {} не поддерживается, пишем без звука", avcodec_get_name(apar->codec_id));
+            audio_.reset();
+            audio_idx_ = -1;
+        } else {
             AVStream* as = avformat_new_stream(out_, nullptr);
-            const int rc = !as      ? -1
-                           : audio_ ? avcodec_parameters_from_context(as->codecpar, audio_->encoder())
-                                    : avcodec_parameters_copy(as->codecpar, apar);
-            if (rc < 0) {
+            if (!as || avcodec_parameters_from_context(as->codecpar, audio_->encoder()) < 0) {
                 free_output();
                 return false;
             }
             as->codecpar->codec_tag = 0;
-            as->time_base = audio_ ? audio_->time_base() : in->streams[audio_idx]->time_base;
+            as->time_base = audio_->time_base();
             out_audio_ = as->index;
         }
     }
@@ -220,6 +209,12 @@ bool SegmentWriter::write_out(AVPacket* pkt, int out_index) {
     return false;
 }
 
+bool SegmentWriter::write_audio(AVPacket* pkt) {
+    if (pkt->dts < 0) return true;  // разгон кодера AAC
+    av_packet_rescale_ts(pkt, audio_->time_base(), out_->streams[out_audio_]->time_base);
+    return write_out(pkt, out_audio_);
+}
+
 bool SegmentWriter::write(const AVPacket* src) {
     if (!out_) return false;
     const bool is_video = src->stream_index == video_idx_;
@@ -251,44 +246,31 @@ bool SegmentWriter::write(const AVPacket* src) {
         }
     }
 
-    if (!is_video && audio_) {
-        bool ok = true;
-        audio_->push(src, rel_us, [&](AVPacket* p) {
-            if (p->dts < 0) return;  // разгон кодера AAC
-            av_packet_rescale_ts(p, audio_->time_base(), out_->streams[out_audio_]->time_base);
-            ok = write_out(p, out_audio_) && ok;
-        });
+    bool ok = true;
+    const auto sink = [&](AVPacket* p) { ok = write_audio(p) && ok; };
+    if (!is_video) {
+        audio_->push(src, rel_us, sink);
         return ok;
     }
+    if (audio_) audio_->keep_up(rel_us, sink);
 
     AVPacket* pkt = av_packet_clone(src);
     if (!pkt) return true;
-    // звук AAC приходит из RTSP без этого флага, а без него ffmpeg при stream copy
-    // выбрасывает дорожку целиком: архив и скачанные файлы оставались немыми
-    if (!is_video) pkt->flags |= AV_PKT_FLAG_KEY;
     const std::int64_t base = av_rescale_q(base_us_, AV_TIME_BASE_Q, tb);
     pkt->pts = (src->pts != AV_NOPTS_VALUE ? src->pts : dts) - base;
     pkt->dts = dts - base;
-    const int out_index = is_video ? 0 : out_audio_;
-    av_packet_rescale_ts(pkt, tb, out_->streams[out_index]->time_base);
-    if (is_video) {
-        const std::int64_t shift = smoother_.shift(pkt->dts);
-        pkt->dts += shift;
-        pkt->pts += shift;
-    }
-    const bool ok = write_out(pkt, out_index);
+    av_packet_rescale_ts(pkt, tb, out_->streams[0]->time_base);
+    const std::int64_t shift = smoother_.shift(pkt->dts);
+    pkt->dts += shift;
+    pkt->pts += shift;
+    ok = write_out(pkt, 0) && ok;
     av_packet_free(&pkt);
     return ok;
 }
 
 void SegmentWriter::close() {
     if (!out_) return;
-    if (audio_ && started_)
-        audio_->flush([&](AVPacket* p) {
-            if (p->dts < 0) return;
-            av_packet_rescale_ts(p, audio_->time_base(), out_->streams[out_audio_]->time_base);
-            write_out(p, out_audio_);
-        });
+    if (audio_ && started_) audio_->finish(video_end_us_, [&](AVPacket* p) { write_audio(p); });
     av_write_trailer(out_);
     free_output();
     syncer_.follow("");

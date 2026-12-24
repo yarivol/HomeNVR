@@ -10,6 +10,10 @@ extern "C" {
 namespace {
 // 44.1 кГц, а не родные 8 кГц: AAC с низкой частотой браузеры играют через раз
 constexpr int kRate = 44100;
+// Звук приходит с опозданием, это ещё не пауза. Отстал сильнее — его нет
+constexpr std::int64_t kMaxLag = kRate * 3 / 2, kLagAfterFill = kRate / 2;
+
+std::int64_t to_samples(std::int64_t us) { return av_rescale(us, kRate, 1000000); }
 }  // namespace
 
 AudioTranscoder::~AudioTranscoder() {
@@ -64,13 +68,9 @@ void AudioTranscoder::push(const AVPacket* pkt, std::int64_t rel_us, const Sink&
     while (avcodec_receive_frame(dec_, f) == 0) {
         if (!ensure_resampler(f)) break;
 
-        // время головы fifo: следуем за камерой, если разошлись больше чем на
-        // 200 мс (потеря пакетов, поправка часов), но никогда не идём назад
-        const std::int64_t expected = av_rescale(rel_us, kRate, 1000000) - av_audio_fifo_size(fifo_);
-        if (next_pts_ == AV_NOPTS_VALUE)
-            next_pts_ = expected > 0 ? expected : 0;
-        else if (expected > next_pts_ + kRate / 5)
-            next_pts_ = expected;
+        // следуем за камерой, если разошлись больше чем на 200 мс (потеря пакетов,
+        // поправка часов), но никогда не идём назад
+        if (to_samples(rel_us) > end() + kRate / 5) silence_until(to_samples(rel_us), sink);
 
         const int max_out = swr_get_out_samples(swr_, f->nb_samples);
         std::uint8_t** buf = nullptr;
@@ -116,8 +116,28 @@ void AudioTranscoder::encode(AVFrame* f, const Sink& sink) {
     av_packet_free(&pkt);
 }
 
-void AudioTranscoder::flush(const Sink& sink) {
-    if (next_pts_ == AV_NOPTS_VALUE) return;  // звука не было
+void AudioTranscoder::silence_until(std::int64_t sample, const Sink& sink) {
+    while (end() < sample) {
+        const int n = static_cast<int>(std::min<std::int64_t>(sample - end(), kRate));
+        std::uint8_t** buf = nullptr;
+        if (av_samples_alloc_array_and_samples(&buf, nullptr, enc_->ch_layout.nb_channels, n, enc_->sample_fmt, 0) < 0)
+            return;
+        av_samples_set_silence(buf, 0, n, enc_->ch_layout.nb_channels, enc_->sample_fmt);
+        const int written = av_audio_fifo_write(fifo_, reinterpret_cast<void**>(buf), n);
+        av_freep(&buf[0]);
+        av_freep(&buf);
+        if (written < n) return;
+        encode_ready(sink, false);
+    }
+}
+
+void AudioTranscoder::keep_up(std::int64_t video_us, const Sink& sink) {
+    const std::int64_t now = to_samples(video_us);
+    if (now - end() > kMaxLag) silence_until(now - kLagAfterFill, sink);
+}
+
+void AudioTranscoder::finish(std::int64_t video_us, const Sink& sink) {
+    silence_until(to_samples(video_us), sink);
     encode_ready(sink, true);
     encode(nullptr, sink);
 }

@@ -166,6 +166,7 @@ int main() {
     live.set_url_provider(sub_rtsp_url);
     live.set_main_url_provider(main_rtsp_url);
     live.set_camera_alive([&recorder] { return recorder.receiving(); });
+    live.set_audio_steady([&recorder] { return recorder.audio_steady_sec(); });
     live.start();
 
     // Экспорт MP4 (Phase 5): очередь задач, stream copy
