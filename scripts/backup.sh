@@ -18,7 +18,7 @@ OUT="$OUT_DIR/homenvr-backup-$STAMP.tar.gz"
 mkdir -p "$OUT_DIR"
 
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
+trap 'rm -rf "$TMP" "$OUT.part"' EXIT
 
 echo "==> PostgreSQL dump"
 docker exec homenvr-postgres pg_dump -U "$PGUSER" -d "$PGDB" -F c -f /tmp/homenvr.dump
@@ -30,7 +30,10 @@ cp -r data/config "$TMP/config"
 [ -f .env ] && cp .env "$TMP/env"
 cp nginx/nginx.conf "$TMP/nginx.conf"
 
-tar -czf "$OUT" -C "$TMP" .
+# готовое имя получает только целый файл: обрезанный (кончилось место) сошёл бы за
+# свежий бэкап и вытеснил настоящий
+tar -czf "$OUT.part" -C "$TMP" .
+mv "$OUT.part" "$OUT"
 echo "OK: $OUT ($(du -h "$OUT" | cut -f1))"
 
 # храним последние 7 бэкапов
