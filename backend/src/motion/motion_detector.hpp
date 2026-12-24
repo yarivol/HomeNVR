@@ -100,6 +100,7 @@ private:
     std::atomic<double> lag_sec_{0};
     std::function<bool()> camera_alive_;
 
+    std::atomic<bool> enabled_{true};  // последнее известное значение настройки
     std::atomic<bool> running_{false};
     std::atomic<bool> reload_requested_{false};
     std::thread thread_;

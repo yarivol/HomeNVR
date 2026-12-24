@@ -15,6 +15,11 @@
 
 namespace db {
 
+// Связь пропала на самом commit: сохранилось или нет, неизвестно
+struct CommitUnknown : pqxx::broken_connection {
+    using pqxx::broken_connection::broken_connection;
+};
+
 class Database {
 public:
     explicit Database(std::string url);
@@ -49,6 +54,7 @@ public:
             if (!conn_ && !connected_.wait_until(lock, lost_at_ + kWait, [&] { return conn_ != nullptr; }))
                 throw pqxx::broken_connection("database is unavailable");
             try {
+                const Watch watch(*this);  // живёт дольше w: откат тоже может зависнуть
                 pqxx::work w{*conn_};
                 if constexpr (std::is_void_v<decltype(fn(w))>) {
                     fn(w);
@@ -62,18 +68,38 @@ public:
             } catch (const pqxx::broken_connection&) {
                 // соединение умерло — разрыв до commit откатывает транзакцию
                 // на сервере, повтор безопасен
-                conn_.reset();
-                lost_at_ = std::chrono::steady_clock::now();
-                lost_.notify_one();
+                lose_connection();
                 if (attempt >= 1) throw;
+            } catch (const pqxx::in_doubt_error& e) {
+                lose_connection();
+                throw CommitUnknown(e.what());  // повторять нельзя: могло и сохраниться
             }
         }
     }
 
 private:
+    // Отмечает, что транзакция идёт, чтобы сторож заметил зависшую
+    class Watch {
+    public:
+        explicit Watch(Database& db);
+        ~Watch();
+        Watch(const Watch&) = delete;
+        Watch& operator=(const Watch&) = delete;
+
+    private:
+        Database& db_;
+    };
+    struct Busy {
+        int fd = -1;  // -1 — транзакции нет
+        std::chrono::steady_clock::time_point since;
+    };
+
+    void lose_connection();  // под mutex_
     void reconnect_loop();
+    void watch_loop();
 
     static constexpr std::chrono::milliseconds kWait{1000};
+    static constexpr std::chrono::seconds kSlow{5};
 
     std::string url_;
     std::unique_ptr<pqxx::connection> conn_;  // nullptr — связи нет, reconnector_ её ищет
@@ -82,6 +108,12 @@ private:
     std::chrono::steady_clock::time_point lost_at_;
     bool stop_ = false;
     std::thread reconnector_;
+
+    std::mutex watch_mutex_;
+    std::condition_variable watch_;
+    Busy busy_;
+    bool watch_stop_ = false;
+    std::thread watchdog_;
     // Детект вложенных tx() в том же потоке (один экземпляр Database на процесс)
     inline static thread_local bool in_tx_ = false;
 };

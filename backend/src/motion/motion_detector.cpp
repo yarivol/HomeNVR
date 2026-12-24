@@ -109,13 +109,14 @@ void MotionDetector::interruptible_sleep(int seconds) {
 
 bool MotionDetector::enabled() {
     try {
-        return db_.tx([](pqxx::work& w) {
+        enabled_ = db_.tx([](pqxx::work& w) {
             return w.exec("SELECT value::text FROM system_settings WHERE key='motion_enabled'")[0][0]
                        .as<std::string>() == "true";
         });
     } catch (...) {
-        return true;
+        // база недоступна: включать выключенный поиск движения это не повод
     }
+    return enabled_;
 }
 
 // При сбое БД остаются прежние значения: сбросив зоны на пустые, детектор
@@ -160,11 +161,13 @@ bool MotionDetector::save_event(const Event& e) {
             w.exec_params(
                 "INSERT INTO motion_events (camera_id, recording_id, started_at, ended_at, "
                 "duration, motion_score, thumbnail_path) "
-                "VALUES (1, "
+                "SELECT 1, "
                 "  (SELECT id FROM recordings WHERE camera_id=1 AND started_at <= to_timestamp($3) + interval '2 seconds' "
                 "     AND COALESCE(ended_at, now()) > to_timestamp($3) ORDER BY started_at DESC LIMIT 1), "
                 "  to_timestamp($3), to_timestamp($3) + make_interval(secs => $2), "
-                "  make_interval(secs => $2), $1, NULLIF($4, ''))",
+                "  make_interval(secs => $2), $1, NULLIF($4, '') "
+                // связь с базой могла пропасть сразу после прошлой попытки, а событие уже там
+                "WHERE NOT EXISTS (SELECT 1 FROM motion_events WHERE camera_id=1 AND started_at = to_timestamp($3))",
                 e.score, e.span_sec, e.started, e.thumbnail);
         });
         return true;

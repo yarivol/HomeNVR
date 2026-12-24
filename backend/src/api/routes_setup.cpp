@@ -137,12 +137,11 @@ void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::st
                 try {
                     const auto streams =
                         discovery::find_streams(*c_ip, c_port, *c_user, *c_pass);
-                    found = streams.main.has_value();
                     db.tx([&](pqxx::work& w) { discovery::save(w, key_hex, streams, c_rtsp_sub.has_value()); });
-                } catch (const pqxx::broken_connection&) {
-                    reload_streams();  // Введённые вручную настройки уже сохранены
-                    throw;
+                    found = streams.main.has_value();
                 } catch (const std::exception& e) {
+                    // и при сбое базы: администратор уже создан, а с ошибкой мастер предложил
+                    // бы повторить и получил бы отказ «Система уже настроена»
                     spdlog::error("setup: camera discovery failed: {}", e.what());
                 }
                 res["camera_found"] = found;

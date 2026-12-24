@@ -28,6 +28,8 @@ public:
                    std::string hls_path);
 
     void set_event_callback(EventFn fn) { event_fn_ = std::move(fn); }
+    // Вызывается раз в минуту после удаления истёкших сессий
+    void set_sessions_check(std::function<void()> fn) { sessions_fn_ = std::move(fn); }
     void start();
     void stop();
 
@@ -71,6 +73,7 @@ private:
     bool adopt_waiting_ = false;  // камера ещё не настроена, возвращать файлы некуда
 
     EventFn event_fn_;
+    std::function<void()> sessions_fn_;
     std::atomic<bool> running_{false};
     std::thread thread_;
     bool warned_ = false;

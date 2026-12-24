@@ -459,6 +459,7 @@ void StorageManager::check() {
         db_.tx([](pqxx::work& w) {
             w.exec("DELETE FROM sessions WHERE expires_at < now()");
         });
+        if (sessions_fn_) sessions_fn_();
     } catch (...) {}
 
     // уведомления storage.warning / storage.critical (ТЗ §41) — один раз на переход

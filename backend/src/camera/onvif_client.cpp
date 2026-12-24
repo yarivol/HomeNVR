@@ -388,14 +388,19 @@ bool OnvifClient::resolve_media_url() {
 
 std::string OnvifClient::pick_media_url(const std::string& reported) {
     const std::string at = rtsp::authority(reported);
-    if (at.empty() || at.substr(0, at.rfind(':')) == ip_) return reported;
+    const auto colon = at.rfind(':');
+    const bool same_host = at.substr(0, colon) == ip_;
+    const std::string port = colon == std::string::npos ? "80" : at.substr(colon + 1);
+    if (at.empty() || (same_host && port == std::to_string(port_))) return reported;
 
     const std::string own = rtsp::with_host(reported, ip_);
     std::string forwarded = own;  // порт снаружи может быть другим
     const std::string own_at = rtsp::authority(own);
     forwarded.replace(forwarded.find(own_at), own_at.size(), ip_ + ":" + std::to_string(port_));
     // открытого порта мало: за ним может оказаться роутер. Нужен ответ камеры
-    for (const auto& url : {forwarded, own})
+    // Адрес верный, а порт другой: у части камер медиа и правда на отдельном порту, поэтому
+    // сначала верим камере
+    for (const auto& url : same_host ? std::vector{own, forwarded} : std::vector{forwarded, own})
         if (request(url, kGetProfiles).find("GetProfilesResponse") != std::string::npos) return url;
     return reported;
 }

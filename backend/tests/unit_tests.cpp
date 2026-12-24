@@ -9,9 +9,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <mutex>
 #include <opencv2/imgproc.hpp>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "../src/api/common.hpp"
 #include "../src/camera/connection_sharing.hpp"
@@ -26,6 +28,7 @@
 #include "../src/recorder/audio_transcoder.hpp"
 #include "../src/recorder/dts_smoother.hpp"
 #include "../src/recorder/packet_tap.hpp"
+#include "../src/recorder/segment_index.hpp"
 #include "../src/storage/segment_path.hpp"
 
 namespace {
@@ -367,6 +370,19 @@ void test_onvif_vendors() {
         const auto big = std::make_unique<FakeCamera>([&](const Req&, const std::string&) { return Reply{200, huge, ""}; });
         CHECK(!discovery::find_streams("127.0.0.1", big->port, "u", "p").onvif);
     }
+    {   // за пробросом порта: свой адрес камера назвала верно, а порт внутренний
+        FakeCamera cam([&](const Req& r, const std::string& base) {
+            return normal(r, has(r, "GetCapabilities") ? "http://127.0.0.1:1" : base);
+        });
+        CHECK(discovery::find_streams("127.0.0.1", cam.port, "u", "p").main.has_value());
+    }
+    {   // медиа-сервис и правда на другом порту, а на основном его нет
+        FakeCamera media(normal);
+        FakeCamera cam([&](const Req& r, const std::string&) {
+            return r.path == "/m" ? Reply{404, "", ""} : normal(r, "http://127.0.0.1:" + std::to_string(media.port));
+        });
+        CHECK(discovery::find_streams("127.0.0.1", cam.port, "u", "p").main.has_value());
+    }
     {   // название в GBK: базе и JSON нужен UTF-8
         FakeCamera cam([&](const Req& r, const std::string& base) -> Reply {
             if (has(r, "GetDeviceInformation"))
@@ -592,6 +608,69 @@ void test_packet_tap() {
 }
 
 // Эфир приходит кусками по 2 с, а часы камеры за сутки уходят на 17 с
+void test_segment_index() {
+    using namespace std::chrono_literals;
+    using Row = SegmentIndex::Row;
+    std::mutex m;
+    std::vector<std::string> log;
+    std::atomic<bool> hang{true}, down{false};
+    const auto save = [&](const Row& r) {
+        while (hang) std::this_thread::sleep_for(1ms);
+        if (down || r.path == "bad") throw std::runtime_error("нет базы");
+        std::lock_guard lock(m);
+        log.push_back(r.path + (r.gone ? " удалён" : r.ended > 0 ? " закрыт" : " открыт"));
+    };
+    const auto wait_log = [&](size_t n) {
+        for (int i = 0; i < 2000; ++i, std::this_thread::sleep_for(1ms)) {
+            std::lock_guard lock(m);
+            if (log.size() >= n) return true;
+        }
+        return false;
+    };
+    const auto row = [](const char* path, double ended = 0) {
+        Row r;
+        r.path = path;
+        r.ended = ended;
+        return r;
+    };
+    {
+        SegmentIndex index(save, 5ms);
+        // база молчит: запись её не ждёт
+        const auto t0 = std::chrono::steady_clock::now();
+        index.put(row("a"));
+        std::this_thread::sleep_for(20ms);  // «a» уже отправлена и зависла
+        index.put(row("a", 5));
+        index.put(row("b"));
+        index.put(row("b", 6));  // первое состояние «b» никому уже не нужно
+        CHECK(std::chrono::steady_clock::now() - t0 < 500ms);
+        hang = false;
+        CHECK(wait_log(3));
+        CHECK((log == std::vector<std::string>{"a открыт", "a закрыт", "b закрыт"}));
+
+        // базы нет: строка дожидается её и приходит последней версией. Негодная остальных не держит
+        log.clear();
+        down = true;
+        index.put(row("bad"));
+        index.put(row("c"));
+        std::this_thread::sleep_for(30ms);
+        Row empty = row("c");
+        empty.gone = true;
+        index.put(empty);
+        down = false;
+        CHECK(wait_log(1));
+        CHECK((log == std::vector<std::string>{"c удалён"}));
+        down = true;
+        index.put(row("d"));
+    }  // остановка без базы не зависает
+    CHECK(log.size() == 1);
+    {   // а с базой ничего не теряет
+        down = false;
+        SegmentIndex index(save, 1h);
+        index.put(row("e", 7));
+    }
+    CHECK(log.back() == "e закрыт");
+}
+
 void test_live_clock() {
     for (const double drift : {0.0002, -0.0002}) {
         const double start = 1000, segment = 2, step = 0.2;
@@ -788,6 +867,7 @@ int main() {
     test_onvif_vendors();
     test_connection_sharing();
     test_segment_names();
+    test_segment_index();
     test_live_clock();
     test_packet_tap();
     test_audio_gaps();

@@ -73,7 +73,8 @@ def set_video(op):
         return False
     rate = config.find(TT + "RateControl")
     video.update(w=int(size.findtext(TT + "Width")), h=int(size.findtext(TT + "Height")),
-                 fps=int(rate.findtext(TT + "FrameRateLimit")), kbps=int(rate.findtext(TT + "BitrateLimit")))
+                 # больше 20 обещает, но не умеет: молча ставит 20, как многие настоящие камеры
+                 fps=min(20, int(rate.findtext(TT + "FrameRateLimit"))), kbps=int(rate.findtext(TT + "BitrateLimit")))
     return True
 
 

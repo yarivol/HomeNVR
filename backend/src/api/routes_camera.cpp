@@ -5,6 +5,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <atomic>
 #include <chrono>
 #include <optional>
 #include <thread>
@@ -22,6 +23,10 @@
 
 namespace api {
 namespace {
+
+// Связь с базой пропала на самом сохранении, и сохранилось ли оно, неизвестно. Выключенная камера
+// тогда продолжала бы записываться, поэтому при первой возможности переподключаемся
+std::atomic<bool> g_unsure{false};
 
 struct Creds {
     std::string ip, user, pass;
@@ -100,8 +105,9 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                             CameraManager& cam, LiveStream& live,
                             const std::function<void()>& reload_streams) {
     // GET /api/camera — настройки без секретов + текущий статус
-    CROW_ROUTE(app, "/api/camera")([&db, &key_hex, &cam, &live](const crow::request& req) {
+    CROW_ROUTE(app, "/api/camera")([&db, &key_hex, &cam, &live, &reload_streams](const crow::request& req) {
         if (!auth::require_user(req, db)) return json_error(401, "Нет авторизации");
+        if (g_unsure.exchange(false)) reload_streams();
 
         crow::json::wvalue res;
         res["status"] = cam.state_str();
@@ -157,6 +163,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
 
     // PATCH /api/camera — обновление настроек (ADMIN)
     // body: {name?, ip?, onvif_port?, username?, password?, rtsp_url?, rtsp_sub_url?, enabled?}
+    // camera_found в ответе — потока для записи не было, и его искали через ONVIF
     CROW_ROUTE(app, "/api/camera").methods(crow::HTTPMethod::PATCH)(
         [&db, &key_hex, &reload_streams](const crow::request& req) {
             if (!auth::require_admin(req, db)) return json_error(403, "Требуются права администратора");
@@ -232,6 +239,9 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                 });
             } catch (const pqxx::data_exception&) {
                 return json_error(400, "Некорректные данные");
+            } catch (const db::CommitUnknown&) {
+                g_unsure = true;
+                throw;
             } catch (const pqxx::broken_connection&) {
                 throw;
             } catch (const std::exception& e) {
@@ -249,18 +259,46 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                     if (std::string(k) == "enabled")
                         changed += std::string("=") + (body["enabled"].b() ? "true" : "false");
                 }
-            spdlog::info("admin: настройки камеры изменены: {}", changed);
+            if (!changed.empty()) spdlog::info("admin: настройки камеры изменены: {}", changed);
 
-            // Смена одного лишь названия не должна рвать запись. Форма всегда шлёт все
-            // поля, поэтому смотрим на значения, а не на то, что прислали
+            // Записывать нечего: камеру пропустили в мастере или адрес потока уже не прочитать.
+            // Без поиска здесь отвечало бы «Сохранено», а запись так и не началась бы
+            std::optional<bool> found;
+            if (!v_rtsp && !v_enabled) try {
+                const auto c = load_creds(db, key_hex).value_or(Creds{});
+                if (!c.ip.empty() && saved_url(db, key_hex, false).empty()) {
+                    found = false;
+                    const auto streams = discovery::find_streams(c.ip, c.port, c.user, c.pass);
+                    // второй поток вписали или убрали руками: его не трогаем
+                    const bool keep_sub = v_rtsp_sub || !saved_url(db, key_hex, true).empty();
+                    const bool current = db.tx([&](pqxx::work& w) {
+                        // Поиск шёл секунды, и камеру могли настроить с другого устройства
+                        if (w.exec_params("SELECT 1 FROM camera WHERE id=1 AND ip_address=$1 AND onvif_port=$2 "
+                                          "AND username=$3", c.ip, c.port, c.user).empty()) return false;
+                        for (const auto& p : w.exec("SELECT rtsp_url_encrypted FROM camera_profiles "
+                                                    "WHERE camera_id=1 AND NOT is_substream"))
+                            if (crypto::try_decrypt(p[0].as<std::string>(), key_hex)) return false;
+                        discovery::save(w, key_hex, streams, keep_sub);
+                        return true;
+                    });
+                    if (current) found = streams.main.has_value();
+                    else found.reset();
+                }
+            } catch (const std::exception& e) {  // сами настройки уже сохранены
+                spdlog::error("camera: поиск потоков после сохранения не удался: {}", e.what());
+            }
+
+            // Смена одного лишь названия не должна рвать запись. Прислать могут и всю форму
+            // без изменений, поэтому смотрим на значения, а не на то, что прислали
             try {
-                if (!before || stream_config(db, key_hex) != before) reload_streams();
+                if (g_unsure.exchange(false) || !before || stream_config(db, key_hex) != before) reload_streams();
             } catch (const pqxx::broken_connection&) {
                 reload_streams();  // Настройки уже сохранены, сравнить их не удалось
                 throw;
             }
             crow::json::wvalue res;
             res["ok"] = true;
+            if (found) res["camera_found"] = *found;
             return crow::response(200, res);
         });
 
@@ -533,6 +571,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                     return json_error(400, "Битрейт вне диапазона камеры");
             }
 
+            const VideoEncoderConfig before = cfg;
             cfg.width = new_w; cfg.height = new_h; cfg.fps = new_fps; cfg.bitrate_kbps = new_br;
             if (!onvif.set_video_encoder_config(cfg))
                 return json_error(400, "Не поддерживается камерой");
@@ -550,7 +589,13 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                  (new_br > 0 && verify.bitrate_kbps != new_br))) {
                 spdlog::warn("camera accepted Set but values differ: {}x{} fps={} br={}",
                              verify.width, verify.height, verify.fps, verify.bitrate_kbps);
-                return json_error(400, "Камера не применила значения");
+                if (verify.width == before.width && verify.height == before.height && verify.fps == before.fps &&
+                    verify.bitrate_kbps == before.bitrate_kbps)
+                    return json_error(400, "Камера не применила значения");
+                reload_streams();  // что-то всё же сменилось, и заголовок потока уже другой
+                return json_error(400, "Камера применила не всё. Сейчас на ней " + std::to_string(verify.width) + "x" +
+                                       std::to_string(verify.height) + ", " + std::to_string(verify.fps) + " fps, " +
+                                       std::to_string(verify.bitrate_kbps) + " кбит/с");
             }
 
             spdlog::info("admin: камера приняла настройки видео: {}x{} fps={} bitrate={}, проверено={}",

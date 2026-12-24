@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Сквозной тест: поднимает настоящую систему (docker compose) с тестовой камерой
-# и проходит путь пользователя, а потом аварии. Около 18 минут без учёта сборки.
+# и проходит путь пользователя, а потом аварии. Около 40 минут без учёта сборки.
 #
 # Запускать на чистой копии репозитория, где нет data/ и работающего HomeNVR:
 #   git clone … /tmp/nvr && cd /tmp/nvr && bash tests/e2e/run.sh
@@ -59,6 +59,15 @@ event_shift() {
         -f null - 2>&1 </dev/null | sed -n 's/.*freeze_end: \([0-9.]*\).*/\1/p' | awk -v at="$at" '{ print (at > $1 ? at - $1 : $1 - at) }'
     done | sort -g | head -1
 }
+# самый большой промежуток между кадрами в видео, записанных после $1, с. Файлы длиннее 20 с
+biggest_hole() {
+  sql "SELECT file_path FROM recordings WHERE ended_at > '$1' AND duration > interval '20 s'" | while read -r file; do
+    back ffprobe -v error -select_streams v -show_entries packet=dts_time -of csv=p=0 "/data/recordings/$file" </dev/null |
+      tr -d , | awk 'NR > 1 && $1 - p > m { m = $1 - p } { p = $1 } END { print m + 0 }'
+  done | sort -g | tail -1
+}
+writes() { [ -n "$(back find /data/recordings/camera -name '*.mp4' -newermt '6 seconds ago')" ]; }
+thawed() { [ "$(docker inspect -f '{{.State.Paused}}' homenvr-postgres)" = false ]; }
 next_of() { sed -n 's/.*"next":\([0-9]*\).*/\1/p'; }
 finish() {
   if [ $failed -gt 0 ]; then
@@ -66,7 +75,7 @@ finish() {
     echo "--- nginx"; docker logs --tail 10 homenvr-nginx 2>&1
   fi
   [ "${KEEP:-}" = 1 ] || dc down -t 30 >/dev/null 2>&1
-  rm -f "$JAR" "$JAR.guest"
+  rm -f "$JAR" "$JAR".*
 }
 trap finish EXIT
 
@@ -93,6 +102,10 @@ check "адреса потоков в базе зашифрованы" sql_is "S
 api -X PATCH $BASE/api/admin/settings -d '{"segment_duration_sec":60,"motion_min_event_sec":2,"motion_cooldown_sec":5}' >/dev/null
 check "запись идёт" until_ok 60 status_is recording running
 check "ONVIF: варианты настроек только для H.264" grep -q '"fps_max":25' <(api $BASE/api/camera/video)
+COUNT=$(segments)
+check "камера применила не всё: сказано, что на ней теперь" grep -q 'Сейчас на ней 1280x720, 20 fps' \
+  <(api -X PATCH $BASE/api/camera/video -d '{"fps":25}')
+check "и поток открыт заново" until_ok 30 sql_ge "SELECT count(*) FROM recordings" $((COUNT + 1))
 check "видео на камере меняется через ONVIF" grep -q '"ok":true' <(api -X PATCH $BASE/api/camera/video -d '{"fps":12,"bitrate_kbps":2048}')
 check "есть закрытый сегмент" until_ok 150 sql_ge "SELECT count(*) FROM recordings WHERE ended_at IS NOT NULL AND duration > interval '50 s'" 1
 FILE=$(sql "SELECT file_path FROM recordings WHERE ended_at IS NOT NULL ORDER BY duration DESC LIMIT 1")
@@ -124,8 +137,34 @@ guest() { curl -s -b "$JAR.guest" -c "$JAR.guest" -H 'Content-Type: application/
 check "вход с пробелом после имени" grep -q '"ok":true' <(guest -X POST $BASE/api/auth/login -d '{"username":"Ваня ","password":"password2"}')
 check "обычный пользователь: настройки закрыты" test "$(guest -o /dev/null -w '%{http_code}' $BASE/api/admin/users)" = 403
 OTHER=$(sql "SELECT id FROM users WHERE username = 'Ваня'")
+token() { awk '/homenvr_session/ { print $7 }' "$1"; }
+python3 tests/e2e/ws_revoked.py "$(token "$JAR.guest")" "$(token "$JAR")" 150 >"$JAR.pages" 2>&1 &
+PAGES=$!
+until_ok 20 grep -q ready "$JAR.pages"
 api -X PATCH $BASE/api/admin/users/$OTHER -d '{"password":"password3"}' >/dev/null
 check "ему сменили пароль: прежний вход не действует" test "$(guest -o /dev/null -w '%{http_code}' $BASE/api/auth/me)" = 401
+guest -X POST $BASE/api/auth/login -d '{"username":"Ваня","password":"password3"}' >/dev/null
+api -X PATCH $BASE/api/admin/users/$OTHER -d '{"enabled":false}' >/dev/null
+api -X PATCH $BASE/api/admin/users/$OTHER -d '{"enabled":true}' >/dev/null
+check "отключили и включили: старый вход не оживает" test "$(guest -o /dev/null -w '%{http_code}' $BASE/api/auth/me)" = 401
+# двое администраторов одновременно снимают права друг с друга
+ADMIN_ROLE="(SELECT id FROM roles WHERE name = 'ADMIN')"
+one_admin_left() {
+  local i one two
+  for i in 1 2 3 4 5; do
+    sql "UPDATE users SET role_id = $ADMIN_ROLE" >/dev/null
+    guest -X POST $BASE/api/auth/login -d '{"username":"Ваня","password":"password3"}' >/dev/null
+    api -o /dev/null -w '%{http_code}' -X PATCH $BASE/api/admin/users/$OTHER -d '{"role":"USER"}' >"$JAR.one" &
+    two=$(guest -o /dev/null -w '%{http_code}' -X PATCH $BASE/api/admin/users/1 -d '{"role":"USER"}')
+    wait $!
+    one=$(cat "$JAR.one")
+    # второму отказ: он уже не администратор (403) или остался последним (409)
+    case "$one $two" in "200 403" | "200 409" | "403 200" | "409 200") ;; *) return 1 ;; esac
+    sql_is "SELECT count(*) FROM users WHERE role_id = $ADMIN_ROLE" 1 || return 1
+  done
+}
+check "один администратор остаётся" one_admin_left
+sql "UPDATE users SET role_id = $ADMIN_ROLE WHERE id = 1" >/dev/null
 api -X DELETE $BASE/api/admin/users/$OTHER >/dev/null
 api -X PATCH $BASE/api/admin/users/1 -d '{"password":"password1"}' >/dev/null
 check "сменил пароль себе: вход остался" code_is /api/auth/me 200
@@ -148,6 +187,7 @@ R=$(api -X POST $BASE/api/export -d "{\"start\":\"$T3\",\"end\":\"$T2\"}")
 ID=$(sed 's/.*"id":\([0-9]*\).*/\1/' <<<"$R")
 check "смена кодека: первый файл до стыка" until_ok 40 body_has "/api/export/$ID" READY
 check "смена кодека: дальше нужен второй файл" test -n "$(next_of <<<"$R")"
+check "открытая страница с прежним паролем закрыта, а чужая нет" wait $PAGES
 
 echo "=== камера сменила разрешение и звук, кодек прежний"
 api -X PATCH $BASE/api/camera -d '{"rtsp_url":"rtsp://camera:8554/main","rtsp_sub_url":""}' >/dev/null
@@ -305,6 +345,10 @@ api -X POST $BASE/api/camera/autodetect -d "{$CAM}" >/dev/null
 sleep 5 # запись и камера ещё переподключаются
 check "автопоиск всё возвращает" until_ok 60 status_is recording running
 check "камера снова на связи" until_ok 60 status_is camera connected
+api -X PATCH $BASE/api/camera -d '{"rtsp_url":"","rtsp_sub_url":""}' >/dev/null
+check "потока нет: «Сохранить» ищет его само" grep -q '"camera_found":true' <(api -X PATCH $BASE/api/camera -d "{$CAM}")
+check "и запись идёт" until_ok 60 status_is recording running
+check "камера и правда на связи" until_ok 60 status_is camera connected
 
 echo "=== рестарт PostgreSQL"
 RESTARTS=$(docker inspect -f '{{.State.StartedAt}}' homenvr-backend)
@@ -317,6 +361,30 @@ check "после возврата базы сессия жива" until_ok 40 c
 check "backend при этом не перезапускался" test "$RESTARTS" = "$(docker inspect -f '{{.State.StartedAt}}' homenvr-backend)"
 check "запись не прервалась" status_is recording running
 check "для страницы камера всё это время на связи" bash -c "! docker logs --since $DB_DOWN homenvr-backend 2>&1 | grep -q 'connected -> disconnected'"
+
+echo "=== база замолчала, не разрывая соединений"
+DB_DOWN=$(date -u +%FT%TZ)
+docker pause homenvr-postgres >/dev/null
+check "сайт не виснет вместе с ней" until_ok 25 code_is /api/auth/me 503
+# руками её никто не размораживает. За эту минуту запись переходит на новый файл
+check "autoheal сам перезапустил зависшую базу" until_ok 150 thawed
+check "база ожила: сессия жива" until_ok 60 code_is /api/auth/me 200
+check "видео за это время записано" until_ok 100 sql_ge \
+  "SELECT count(*) FROM recordings WHERE started_at > '$DB_DOWN' AND ended_at IS NOT NULL" 1
+check "между файлами пропусков нет" sql_is "SELECT count(*) FROM (SELECT started_at, started_at - lag(ended_at) OVER
+  (ORDER BY started_at) AS gap FROM recordings) s WHERE started_at > '$DB_DOWN' AND gap > interval '2 s'" 0
+HOLE=$(biggest_hole "$DB_DOWN")
+check "и внутри файлов тоже (самый большой промежуток $HOLE с)" awk "BEGIN { exit !(\"$HOLE\" != \"\" && $HOLE + 0 < 1) }"
+docker stop -t 5 homenvr-postgres >/dev/null
+T1=$(date -u +%FT%TZ)
+docker restart -t 1 homenvr-test-camera >/dev/null
+sleep 10
+check "камера пропала, пока базы нет: запись возвращается, не дожидаясь базы" until_ok 40 writes
+docker start homenvr-postgres >/dev/null
+check "база вернулась: видео появилось в архиве" until_ok 60 sql_ge \
+  "SELECT count(*) FROM recordings WHERE started_at > '$T1'" 1
+check "сессия жива" until_ok 40 code_is /api/auth/me 200
+check "backend не перезапускался" test "$RESTARTS" = "$(docker inspect -f '{{.State.StartedAt}}' homenvr-backend)"
 
 echo "=== обрыв камеры"
 docker stop -t 2 homenvr-test-camera >/dev/null

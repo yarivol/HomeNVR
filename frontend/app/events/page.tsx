@@ -12,6 +12,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 
 const PAD = 10_000; // запас до и после события в скачанном файле
+const RETRY_MS = 5000;
 
 function seconds(e: MotionEvent): number {
   return e.ended_at ? Math.max(1, Math.round((Date.parse(e.ended_at) - Date.parse(e.started_at)) / 1000)) : 0;
@@ -27,18 +28,27 @@ export default function EventsPage() {
   useEffect(() => {
     if (!user) return;
     let alive = true; // ответ по прошлой дате не должен затереть новую
+    let retry: ReturnType<typeof setTimeout> | undefined;
     setEvents(null);
     setError("");
     const { from, to } = dayBounds(day);
-    apiJson<{ events: MotionEvent[] }>(`/api/events?from=${from}&to=${to}`)
-      .then((r) => alive && setEvents(r.events))
-      .catch((e) => {
-        if (!alive) return;
-        setEvents([]);
-        setError(e instanceof Error ? e.message : "Ошибка загрузки");
-      });
+    // База или сервер перезапускаются за секунды, поэтому после ошибки пробуем снова
+    const load = () =>
+      apiJson<{ events: MotionEvent[] }>(`/api/events?from=${from}&to=${to}`)
+        .then((r) => {
+          if (!alive) return;
+          setEvents(r.events);
+          setError("");
+        })
+        .catch((e) => {
+          if (!alive) return;
+          setError(e instanceof Error ? e.message : "Ошибка загрузки");
+          retry = setTimeout(load, RETRY_MS);
+        });
+    load();
     return () => {
       alive = false;
+      clearTimeout(retry);
     };
   }, [user, day]);
 
@@ -70,7 +80,7 @@ export default function EventsPage() {
       {events === null ? (
         <SkeletonRows rows={5} className="h-[88px]" />
       ) : events.length === 0 ? (
-        !error && <p className="animate-fade text-neutral-500">За этот день событий нет</p>
+        <p className="animate-fade text-neutral-500">За этот день событий нет</p>
       ) : (
         <ul className="flex flex-col gap-2">
           {events.map((e) => (

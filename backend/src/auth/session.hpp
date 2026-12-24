@@ -24,11 +24,15 @@ struct AuthUser {
 // Токен из cookie "homenvr_session"; пусто — нет или не похож на UUID
 std::string extract_token(const crow::request& req);
 
-// Создаёт сессию, возвращает токен (uuid)
-std::string create_session(db::Database& db, int user_id);
+// Создаёт сессию, возвращает токен (uuid). Пусто: пока сверяли пароль, его сменили
+// или человека отключили
+std::string create_session(db::Database& db, int user_id, const std::string& password_hash);
 
 // Удаляет сессию
 void destroy_session(db::Database& db, const std::string& token);
+
+// Чья это сессия. nullopt — её нет, она кончилась или человека отключили
+std::optional<AuthUser> session_user(db::Database& db, const std::string& token);
 
 // Достаёт пользователя из cookie "homenvr_session". nullopt — не авторизован.
 std::optional<AuthUser> authenticate(const crow::request& req, db::Database& db);

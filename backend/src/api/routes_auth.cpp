@@ -107,13 +107,15 @@ void register_auth_routes(crow::SimpleApp& app, db::Database& db) {
                                    r[0]["enabled"].as<bool>());
         });
 
-        bool ok = false;
-        if (user && std::get<2>(*user))
-            ok = auth::verify_password(std::get<1>(*user), password);
-        else
+        std::string token;  // пусто — войти нельзя
+        if (user && std::get<2>(*user)) {
+            if (auth::verify_password(std::get<1>(*user), password))
+                token = auth::create_session(db, std::get<0>(*user), std::get<1>(*user));
+        } else {
             auth::verify_password(dummy_hash(), password);  // выравниваем timing (M9)
+        }
 
-        if (!ok) {
+        if (token.empty()) {
             register_fail(ip);
             // имя пришло снаружи: перевод строки в нём подделал бы запись в логе
             std::string shown = username;
@@ -123,7 +125,6 @@ void register_auth_routes(crow::SimpleApp& app, db::Database& db) {
         }
 
         clear_fails(ip);
-        const std::string token = auth::create_session(db, std::get<0>(*user));
         spdlog::info("user '{}' logged in", username);
 
         crow::json::wvalue res;

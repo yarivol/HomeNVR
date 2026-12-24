@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -14,6 +15,7 @@ extern "C" {
 #include "../db/database.hpp"
 #include "dts_smoother.hpp"
 #include "file_syncer.hpp"
+#include "segment_index.hpp"
 #include "audio_transcoder.hpp"
 
 class SegmentWriter {
@@ -30,9 +32,6 @@ public:
     bool write(const AVPacket* pkt);
 
     void close();
-    // Сегмент закрылся, пока база лежала. Следующего можно ждать часами (запись по движению),
-    // и всё это время архив показывал бы, что запись ещё идёт
-    void flush_pending();
     bool is_open() const { return out_ != nullptr; }
     bool disk_failed() const { return syncer_.failed(); }  // видео не доходит до диска
     bool disk_stuck() const { return syncer_.stuck(); }    // и даже не отвечает
@@ -44,17 +43,7 @@ public:
     static void recover_unfinished(db::Database& db, const std::string& recordings_path);
 
 private:
-    struct Meta {
-        long long id = 0;  // 0 — INSERT ещё не прошёл
-        std::string path;
-        double started = 0, ended = 0;  // unix-время, 0 = не закончен
-        long long size = 0;
-        std::string codec;
-        int width = 0, height = 0;
-    };
-
-    bool save(Meta& m);     // INSERT/UPDATE; false — БД недоступна
-    void retry_pending();   // БД ожила — дописываем накопившееся
+    std::string new_path();
     bool write_out(AVPacket* pkt, int out_index);
     bool write_audio(AVPacket* pkt);  // пакет от перекодировщика
     void free_output();
@@ -62,6 +51,7 @@ private:
     db::Database& db_;
     std::string root_;
     FileSyncer syncer_;
+    SegmentIndex index_;
 
     AVFormatContext* in_ = nullptr;
     AVFormatContext* out_ = nullptr;
@@ -75,11 +65,10 @@ private:
     double lead_sec_ = 0;
     std::chrono::steady_clock::time_point opened_{};
     double clock_offset_ = 0;  // часы сервера минус монотонные при открытии
+    std::optional<double> names_checked_;  // и при последней сверке имени файла с базой
     std::vector<std::int64_t> last_dts_;  // по выходным потокам
     DtsSmoother smoother_;  // видео
     int write_errors_ = 0;
 
-    Meta meta_;
-    std::vector<Meta> pending_;  // закрытые сегменты, не попавшие в БД
-    std::chrono::steady_clock::time_point next_flush_{};
+    SegmentIndex::Row meta_;
 };

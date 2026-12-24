@@ -9,7 +9,7 @@ interface Task {
 
 const POLL_MS = 1500;
 const MAX_FAILS = 10; // подряд: короткий перезапуск сервера скачивание не срывает
-const MAX_WAIT_MS = 30 * 60_000; // столько же backend даёт на сборку файла
+const MAX_WAIT_MS = 35 * 60_000; // backend даёт на сборку файла 30 минут
 
 export async function downloadRange(from: number, to: number, onFile?: (url: string) => void): Promise<void> {
   const end = Math.min(to, Date.now());
@@ -27,7 +27,9 @@ async function downloadFile(
     body: JSON.stringify({ start: new Date(from).toISOString(), end: new Date(to).toISOString() }),
   });
   let fails = 0;
-  for (const deadline = Date.now() + MAX_WAIT_MS; Date.now() < deadline; ) {
+  // Считаем только саму сборку и по числу опросов: перед нами в очереди может быть чужой
+  // файл, а телефон в кармане часами не спрашивает вообще
+  for (let waited = 0; waited < MAX_WAIT_MS; ) {
     await new Promise((r) => setTimeout(r, POLL_MS));
     let st: Task;
     try {
@@ -46,6 +48,8 @@ async function downloadFile(
       return task.next;
     }
     if (st.status === "FAILED") throw new Error("Не удалось подготовить файл. Возможно, за этот период нет записи");
+    if (st.status === "EXPIRED") throw new Error("Готовый файл хранится час и уже удалён, скачайте ещё раз");
+    if (st.status !== "QUEUED") waited += POLL_MS;
   }
   throw new Error("Файл готовится слишком долго, попробуйте период короче");
 }

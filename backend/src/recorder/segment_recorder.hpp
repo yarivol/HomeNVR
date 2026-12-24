@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 #include "../camera/connection_sharing.hpp"
 #include "../db/database.hpp"
@@ -83,8 +84,8 @@ private:
     bool record_session(const std::string& url, bool by_motion);
     bool motion_now(int cooldown_sec) const;
     std::string current_url();
+    std::string setting(const char* key, const std::string& fallback);
     int setting_int(const char* key, int fallback);
-    std::string recording_mode();
     bool interruptible_sleep(int seconds);  // true — разбудил camera_found()
     void emit(const char* event);
 
@@ -97,6 +98,7 @@ private:
     std::function<long long()> others_ms_;
     std::function<double()> motion_lag_;
     RefusalCounter refusals_;      // только поток run()
+    std::unordered_map<std::string, std::string> settings_;  // последние известные; тоже
     Miss miss_ = Miss::Refused;    // почему сорвалась последняя сессия; тоже
     std::string video_codec_;
 

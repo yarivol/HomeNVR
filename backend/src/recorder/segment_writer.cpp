@@ -52,7 +52,8 @@ bool known_in_db(db::Database& db, const std::string& path) {
 }
 
 // Путь сегмента (ТЗ §19): camera/YYYY/MM/DD/HH/HHMM.mp4
-std::string make_segment_path(db::Database& db, const std::string& root) {
+template <typename Taken>
+std::string make_segment_path(const std::string& root, Taken&& taken) {
     const std::time_t now = std::time(nullptr);
     std::tm t{};
     localtime_r(&now, &t);
@@ -70,14 +71,41 @@ std::string make_segment_path(db::Database& db, const std::string& root) {
         else
             std::snprintf(name, sizeof(name), "%02d%02d_%d.mp4", t.tm_hour, t.tm_min, suffix);
         const auto rel = (fs::path(dir) / name).generic_string();
-        if (!fs::exists(fs::path(root) / rel, ec) && !known_in_db(db, rel)) return rel;
+        if (!fs::exists(fs::path(root) / rel, ec) && !taken(rel)) return rel;
     }
+}
+
+void save_row(db::Database& db, const SegmentIndex::Row& row) {
+    db.tx([&](pqxx::work& w) {
+        if (row.gone) {
+            w.exec_params("DELETE FROM recordings WHERE file_path=$1", row.path);
+            return;
+        }
+        // Строка уже есть, если файл вернул в архив StorageManager, пока база лежала, или
+        // если связь пропала сразу после прошлого сохранения
+        const auto known = w.exec_params("SELECT max(id) FROM recordings WHERE file_path=$1", row.path);
+        long long id = known[0][0].is_null() ? 0 : known[0][0].as<long long>();
+        if (id == 0)
+            id = w.exec_params(
+                      "INSERT INTO recordings (camera_id, started_at, file_path, codec, width, height) "
+                      "VALUES (1, to_timestamp($1), $2, $3, $4, $5) RETURNING id",
+                      row.started, row.path, row.codec, row.width, row.height)[0][0]
+                     .as<long long>();
+        if (row.ended > 0)
+            w.exec_params(
+                "UPDATE recordings SET started_at=to_timestamp($4), ended_at=to_timestamp($1), "
+                "file_size=$2, duration=to_timestamp($1) - to_timestamp($4) WHERE id=$3",
+                row.ended, row.size, id, row.started);
+        else
+            w.exec_params("UPDATE recordings SET started_at=to_timestamp($1) WHERE id=$2", row.started, id);
+    });
 }
 
 }  // namespace
 
 SegmentWriter::SegmentWriter(db::Database& db, std::string recordings_path)
-    : db_(db), root_(std::move(recordings_path)), syncer_((fs::path(root_) / "camera").generic_string()) {}
+    : db_(db), root_(std::move(recordings_path)), syncer_((fs::path(root_) / "camera").generic_string()),
+      index_([&db](const SegmentIndex::Row& row) { save_row(db, row); }) {}
 
 // По монотонным часам: перевод системного времени назад иначе остановил бы
 // нарезку, и сегмент рос бы часами
@@ -98,9 +126,17 @@ void SegmentWriter::free_output() {
     audio_.reset();
 }
 
+// Минуты не повторяются, пока идут часы, поэтому базу об имени спрашиваем только после запуска и
+// перевода часов: ждать её ответа на каждом файле нельзя
+std::string SegmentWriter::new_path() {
+    const double offset = clock_offset();
+    const bool ask = !names_checked_ || std::abs(offset - *names_checked_) > kMaxStartFixSec;
+    names_checked_ = offset;
+    return make_segment_path(root_, [&](const std::string& rel) { return ask && known_in_db(db_, rel); });
+}
+
 bool SegmentWriter::open(AVFormatContext* in, int video_idx, int audio_idx, double lead_sec) {
     close();
-    retry_pending();
 
     in_ = in;
     video_idx_ = video_idx;
@@ -114,8 +150,8 @@ bool SegmentWriter::open(AVFormatContext* in, int video_idx, int audio_idx, doub
     clock_offset_ = clock_offset();
     write_errors_ = 0;
 
-    meta_ = Meta{};
-    meta_.path = make_segment_path(db_, root_);
+    meta_ = {};
+    meta_.path = new_path();
     const std::string full = (fs::path(root_) / meta_.path).generic_string();
 
     if (avformat_alloc_output_context2(&out_, nullptr, "mp4", full.c_str()) < 0 || !out_) {
@@ -184,7 +220,7 @@ bool SegmentWriter::open(AVFormatContext* in, int video_idx, int audio_idx, doub
     meta_.codec = avcodec_get_name(vpar->codec_id);
     meta_.width = vpar->width;
     meta_.height = vpar->height;
-    save(meta_);
+    index_.put(meta_);
     spdlog::info("segment opened: {}", meta_.path);
     return true;
 }
@@ -243,7 +279,7 @@ bool SegmentWriter::write(const AVPacket* src) {
         video_end_us_ = std::max(video_end_us_, rel_us);
         if (!start_saved_ && std::chrono::steady_clock::now() - opened_ >= kStartSettled) {
             start_saved_ = true;
-            save(meta_);
+            index_.put(meta_);
         }
     }
 
@@ -283,15 +319,8 @@ void SegmentWriter::close() {
     if (gone || !started_ || (!ec && size == 0)) {
         // Ни одного кадра — пустышка в архиве не нужна. Другая ошибка диска не повод удалять видео
         fs::remove(full, ec);
-        if (meta_.id) {
-            try {
-                db_.tx([&](pqxx::work& w) {
-                    w.exec_params("DELETE FROM recordings WHERE id=$1", meta_.id);
-                });
-            } catch (const std::exception& e) {
-                spdlog::error("recorder: db delete failed: {}", e.what());
-            }
-        }
+        meta_.gone = true;
+        index_.put(meta_);
         return;
     }
     meta_.size = ec ? 0 : static_cast<long long>(size);
@@ -300,56 +329,8 @@ void SegmentWriter::close() {
     // кадра, и архив обещал бы видео, которого нет
     const double video_end = meta_.started + video_end_us_ / 1e6;
     if (std::abs(meta_.ended - video_end) > kMaxTailSec) meta_.ended = video_end;
-    retry_pending();
-    if (!save(meta_)) pending_.push_back(meta_);
+    index_.put(meta_);
     spdlog::info("segment closed: {}", meta_.path);
-}
-
-bool SegmentWriter::save(Meta& m) {
-    try {
-        m.id = db_.tx([&](pqxx::work& w) {
-            // db.tx может повторить лямбду после реконнекта — m внутри не меняем
-            long long id = m.id;
-            if (id == 0) {
-                // файл мог уже вернуть в архив StorageManager, пока БД лежала
-                const auto known = w.exec_params("SELECT id FROM recordings WHERE file_path=$1", m.path);
-                if (!known.empty()) id = known[0][0].as<long long>();
-            }
-            if (id == 0)
-                id = w.exec_params(
-                          "INSERT INTO recordings (camera_id, started_at, file_path, codec, width, height) "
-                          "VALUES (1, to_timestamp($1), $2, $3, $4, $5) RETURNING id",
-                          m.started, m.path, m.codec, m.width, m.height)[0][0]
-                         .as<long long>();
-            else if (m.ended == 0)
-                w.exec_params("UPDATE recordings SET started_at=to_timestamp($1) WHERE id=$2", m.started, id);
-            if (m.ended > 0)
-                w.exec_params(
-                    "UPDATE recordings SET started_at=to_timestamp($4), ended_at=to_timestamp($1), "
-                    "file_size=$2, duration=to_timestamp($1) - to_timestamp($4) WHERE id=$3",
-                    m.ended, m.size, id, m.started);
-            return id;
-        });
-        return true;
-    } catch (const std::exception& e) {
-        spdlog::error("recorder: db save failed: {}", e.what());
-        return false;
-    }
-}
-
-void SegmentWriter::flush_pending() {
-    const auto now = std::chrono::steady_clock::now();
-    if (pending_.empty() || now < next_flush_) return;
-    next_flush_ = now + std::chrono::seconds(10);
-    retry_pending();
-}
-
-void SegmentWriter::retry_pending() {
-    while (!pending_.empty()) {
-        if (!save(pending_.front())) return;
-        spdlog::info("recorder: сегмент {} дописан в БД", pending_.front().path);
-        pending_.erase(pending_.begin());
-    }
 }
 
 void SegmentWriter::recover_unfinished(db::Database& db, const std::string& recordings_path) {

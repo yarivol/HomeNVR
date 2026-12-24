@@ -176,13 +176,16 @@ function CameraTab() {
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
 
+  const loaded = useRef(form); // что пришло с сервера
+
   const load = useCallback(async () => {
     const c = await apiJson<CameraInfo>("/api/camera");
     setInfo(c);
-    setForm({
+    loaded.current = {
       name: c.name ?? "Камера", ip: c.ip_address ?? "", onvif_port: String(c.onvif_port ?? 80),
       username: c.username ?? "", password: "", rtsp_url: "", rtsp_sub_url: "",
-    });
+    };
+    setForm(loaded.current);
   }, []);
   const loadError = useLoad(load);
 
@@ -195,12 +198,11 @@ function CameraTab() {
   });
   // секреты и адреса потоков сервер не отдаёт; пустое поле значит «не менять»
   const rtspUrl = form.rtsp_url.trim();
-  const rtspSubUrl = form.rtsp_sub_url.trim();
-  const payload = () => ({
-    name: form.name, ip: form.ip.trim(), onvif_port: onvifPort(form.onvif_port), username: form.username,
-    ...(form.password ? { password: form.password } : {}),
-    ...(rtspUrl ? { rtsp_url: rtspUrl } : {}),
-    ...(rtspSubUrl ? { rtsp_sub_url: rtspSubUrl } : {}),
+  const payload = (f = form): Settings => ({
+    name: f.name, ip: f.ip.trim(), onvif_port: onvifPort(f.onvif_port), username: f.username,
+    ...(f.password ? { password: f.password } : {}),
+    ...(f.rtsp_url.trim() ? { rtsp_url: f.rtsp_url.trim() } : {}),
+    ...(f.rtsp_sub_url.trim() ? { rtsp_sub_url: f.rtsp_sub_url.trim() } : {}),
   });
 
   async function run(progress: string, action: () => Promise<string>) {
@@ -214,10 +216,18 @@ function CameraTab() {
       setBusy(false);
     }
   }
-  const patch = (body: object, done: string) => async () => {
-    await apiJson("/api/camera", { method: "PATCH", body: JSON.stringify(body) });
+  // Отправляем только изменённое: страница могла быть открыта давно, и адрес камеры с тех пор
+  // сменили с другого устройства. Если потока для записи нет, сервер поищет его сам
+  const save = async () => {
+    const before = payload(loaded.current);
+    const body = Object.fromEntries(Object.entries(payload()).filter(([k, v]) => v !== before[k]));
+    const r = await apiJson<{ camera_found?: boolean }>("/api/camera", { method: "PATCH", body: JSON.stringify(body) });
     await load();
-    return done;
+    return r.camera_found === undefined
+      ? "Сохранено"
+      : r.camera_found
+        ? "Сохранено, поток камеры найден"
+        : "Сохранено, но поток камеры найти не удалось. Проверьте адрес, логин и пароль или укажите RTSP URL";
   };
   // Отдельная кнопка, а не вся форма: то, что в неё уже вписали, не теряем
   const patchOne = (body: object, done: string) => async () => {
@@ -230,13 +240,13 @@ function CameraTab() {
       await apiJson<CameraTest>("/api/camera/test", { method: "POST", body: JSON.stringify(payload()) })
     );
   const autodetect = async () => {
-    const { name, ip, onvif_port, username, password } = payload() as Record<string, unknown>;
+    const { name, ip, onvif_port, username, password } = payload();
     const r = await apiJson<{ main: { width: number; height: number }; has_sub: boolean }>(
       "/api/camera/autodetect",
       { method: "POST", body: JSON.stringify({ ip, onvif_port, username, ...(password ? { password } : {}) }) }
     );
-    if (name !== info?.name) await patch({ name }, "")();
-    else await load();
+    if (name !== info?.name) await apiJson("/api/camera", { method: "PATCH", body: JSON.stringify({ name }) });
+    await load();
     return `Найден поток ${r.main.width}x${r.main.height}${r.has_sub ? " и второй, облегчённый" : ""}. Сохранено.`;
   };
 
@@ -289,7 +299,7 @@ function CameraTab() {
 
       {msg && <p role="status" className="text-sm text-neutral-600">{msg}</p>}
       <div className="flex flex-wrap gap-2">
-        <button className={btn} disabled={busy} onClick={() => run("Сохраняем…", patch(payload(), "Сохранено"))}>
+        <button className={btn} disabled={busy} onClick={() => run(main ? "Сохраняем…" : "Сохраняем и ищем поток…", save)}>
           Сохранить
         </button>
         <button className={btnLight} disabled={busy || !(form.ip.trim() || rtspUrl || main)}

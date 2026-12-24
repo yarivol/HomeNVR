@@ -12,6 +12,9 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <memory>
+#include <mutex>
+#include <optional>
 
 #include "api/common.hpp"
 #include "api/routes.hpp"
@@ -106,7 +109,7 @@ int main() {
 
     // RTSP URL из БД: расшифровка + логин/пароль камеры, если их нет в самом
     // адресе. URL никогда не логируем. Пусто — камера не настроена или выключена.
-    auto camera_url = [&db, &key_hex](bool prefer_sub) -> std::string {
+    auto read_camera_url = [&db, &key_hex](bool prefer_sub) -> std::string {
         return db.tx([&](pqxx::work& w) -> std::string {
             const auto r = w.exec_params(
                 "SELECT p.rtsp_url_encrypted, c.username, c.password_encrypted "
@@ -127,10 +130,26 @@ int main() {
             return rtsp::with_credentials(*url, r[0]["username"].as<std::string>(), *password);
         });
     };
+    // Пока база недоступна, подключаемся по последнему известному адресу. Иначе, пропади в это
+    // время и камера, запись стояла бы до возвращения базы
+    std::mutex known_mutex;
+    std::optional<std::string> known_url[2];
+    auto camera_url = [&](bool prefer_sub) {
+        try {
+            const std::string url = read_camera_url(prefer_sub);
+            std::lock_guard lock(known_mutex);
+            known_url[prefer_sub] = url;
+            return url;
+        } catch (const pqxx::broken_connection&) {
+            std::lock_guard lock(known_mutex);
+            if (!known_url[prefer_sub]) throw;
+            return *known_url[prefer_sub];
+        }
+    };
     // запись — основной поток; движение и live — суб-поток, если он есть (ТЗ §73.3)
     // Пока камера не принимает пароль, стучится к ней только менеджер камеры
-    auto main_rtsp_url = [camera_url, &cam] { return cam.rejected() ? "" : camera_url(false); };
-    auto sub_rtsp_url = [camera_url, &cam] { return cam.rejected() ? "" : camera_url(true); };
+    auto main_rtsp_url = [&camera_url, &cam] { return cam.rejected() ? "" : camera_url(false); };
+    auto sub_rtsp_url = [&camera_url, &cam] { return cam.rejected() ? "" : camera_url(true); };
     // Рекордер (Phase 3): пишет сегменты по 5 минут, stream copy
     SegmentRecorder recorder(db, cfg.recordings_path);
     recorder.set_event_callback([&ws_hub](const std::string& event, const std::string& payload) {
@@ -141,7 +160,7 @@ int main() {
     // Подключений камера может дать меньше, чем нам нужно: тогда они объединяются
     ConnectionSharing sharing;
 
-    cam.set_url_provider([camera_url] { return camera_url(false); });
+    cam.set_url_provider([&camera_url] { return camera_url(false); });
     cam.set_alive_check([&recorder] { return recorder.receiving(); });
     cam.set_event_callback([&ws_hub, &recorder](const std::string& event, const std::string& payload) {
         if (event == "camera.connected") recorder.camera_found();
@@ -153,6 +172,11 @@ int main() {
     StorageManager storage(db, cfg.recordings_path, cfg.thumbnails_path, cfg.hls_path);
     storage.set_event_callback([&ws_hub](const std::string& event, const std::string& payload) {
         ws_hub.broadcast(event, payload);
+    });
+    // Доступ к /ws проверяется при подключении, а открытая страница держит его сутками
+    storage.set_sessions_check([&ws_hub, &db] {
+        for (const auto& token : ws_hub.tokens())
+            if (!auth::session_user(db, token)) ws_hub.drop(token);
     });
     storage.start();
 
@@ -255,16 +279,20 @@ int main() {
     // WebSocket (ТЗ §41) — только для авторизованных (сессионная cookie
     // уходит с handshake автоматически); без сессии соединение отклоняем
     CROW_WEBSOCKET_ROUTE(app, "/ws")
-        .onaccept([&db](const crow::request& req, void**) {
+        .onaccept([&db](const crow::request& req, void** token) {
             try {
-                return auth::authenticate(req, db).has_value();
+                if (!auth::authenticate(req, db)) return false;
+                *token = new std::string(auth::extract_token(req));  // заберёт onopen
+                return true;
             } catch (const std::exception& e) {
                 spdlog::error("ws: {}", e.what());
                 return false;
             }
         })
         .onopen([&ws_hub](crow::websocket::connection& conn) {
-            ws_hub.add(&conn);
+            const std::unique_ptr<std::string> token(static_cast<std::string*>(conn.userdata()));
+            conn.userdata(nullptr);
+            ws_hub.add(&conn, *token);
             spdlog::debug("ws client connected (total: {})", ws_hub.size());
         })
         .onclose([&ws_hub](crow::websocket::connection& conn, const std::string& reason, std::uint16_t) {

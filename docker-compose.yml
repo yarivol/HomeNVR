@@ -55,7 +55,8 @@ services:
     container_name: homenvr-backend
     environment:
       # логин и пароль отдельно: внутри адреса @, /, # и % в пароле его ломали
-      DATABASE_URL: postgresql://postgres:5432
+      # keepalive: если связь с базой оборвалась молча, узнаём за полминуты, а не за два часа
+      DATABASE_URL: postgresql://postgres:5432?keepalives_idle=15&keepalives_interval=5&tcp_user_timeout=15000
       PGUSER: ${POSTGRES_USER}
       PGPASSWORD: ${POSTGRES_PASSWORD}
       PGDATABASE: ${POSTGRES_DB}
@@ -116,6 +117,9 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+      # После отключения питания база доигрывает журнал, на медленном диске это минуты.
+      # Иначе autoheal перезапускал бы её по кругу, и журнал начинался бы заново
+      start_period: 10m
     labels:
       autoheal: "true"
     logging: *default-logging

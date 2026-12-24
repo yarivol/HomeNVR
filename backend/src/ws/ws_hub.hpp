@@ -4,13 +4,15 @@
 
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 
 class WsHub {
 public:
-    void add(crow::websocket::connection* conn) {
+    // token — сессия, с которой подключились
+    void add(crow::websocket::connection* conn, std::string token) {
         std::lock_guard lock(mutex_);
-        conns_.insert(conn);
+        conns_[conn] = std::move(token);
     }
 
     void remove(crow::websocket::connection* conn) {
@@ -27,10 +29,30 @@ public:
     void broadcast(const std::string& event, const std::string& payload = "{}") {
         const std::string msg = "{\"event\":\"" + event + "\",\"data\":" + payload + "}";
         std::lock_guard lock(mutex_);
-        for (auto* conn : conns_) conn->send_text(msg);
+        for (const auto& [conn, token] : conns_) conn->send_text(msg);
+    }
+
+    std::unordered_set<std::string> tokens() const {
+        std::lock_guard lock(mutex_);
+        std::unordered_set<std::string> out;
+        for (const auto& [conn, token] : conns_) out.insert(token);
+        return out;
+    }
+
+    // Человек вышел, его отключили или сменили ему пароль: события ему больше не положены
+    void drop(const std::string& token) {
+        std::lock_guard lock(mutex_);
+        for (auto it = conns_.begin(); it != conns_.end();) {
+            if (it->second != token) {
+                ++it;
+                continue;
+            }
+            it->first->close("session is over");
+            it = conns_.erase(it);
+        }
     }
 
 private:
     mutable std::mutex mutex_;
-    std::unordered_set<crow::websocket::connection*> conns_;
+    std::unordered_map<crow::websocket::connection*, std::string> conns_;
 };

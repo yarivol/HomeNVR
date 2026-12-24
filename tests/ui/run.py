@@ -295,6 +295,32 @@ def several_files(page, srv):
     assert page.get_by_role("link", name="Часть 1").get_attribute("href") == "/api/export/1/file"
 
 
+def sleeping_phone_gets_its_file(page, srv):
+    """файл ждал очереди, а телефон спал: скачивание не срывается, про удалённый файл сказано прямо"""
+    srv.recordings = [record(1, yesterday + timedelta(hours=9), yesterday + timedelta(hours=11))]
+    srv.custom["POST /api/export"] = lambda r: answer(r, {"id": 1})
+    srv.custom["GET /api/export/1"] = lambda r: answer(r, {"status": "QUEUED"})
+    downloads = []
+    page.on("download", lambda d: downloads.append(d.url))
+    page.clock.install()
+    page.goto(f"{BASE}/archive")
+    page.locator("input[type=date]").fill(day(yesterday))
+    page.locator("#range-from").fill("09:00:00")
+    page.locator("#range-to").fill("09:10:00")
+    for status in ("READY", "EXPIRED"):
+        srv.custom["GET /api/export/1"] = lambda r: answer(r, {"status": "QUEUED"})
+        asked = len(srv.sent("GET /api/export/1"))
+        page.get_by_role("button", name="Скачать MP4").click()
+        wait("готовность не спрошена", 10, lambda: len(srv.sent("GET /api/export/1")) > asked)
+        page.clock.fast_forward("50:00")
+        srv.custom["GET /api/export/1"] = lambda r, s=status: answer(
+            r, {"status": s, **({"download_url": "/api/export/1/file"} if s == "READY" else {})})
+        expect(page.get_by_role("button", name="Скачать MP4")).to_be_enabled(timeout=10_000)
+        assert page.get_by_text("слишком долго").count() == 0
+        wait("файл не скачан", 5, lambda: downloads == [f"{BASE}/api/export/1/file"])
+        assert page.get_by_text("хранится час").count() == (status == "EXPIRED")
+
+
 def logout_failure(page, srv):
     """сервер не ответил на «Выйти»: страница об этом говорит и остаётся на месте"""
     srv.custom["POST /api/auth/logout"] = lambda r: r.abort()
@@ -343,8 +369,20 @@ def camera_form(page, srv):
     page.get_by_label("Порт ONVIF").fill("0")
     page.get_by_role("button", name="Сохранить", exact=True).click()
     wait("сохранение", 5, lambda: len(srv.sent("PATCH /api/camera")) == 2)
-    sent = srv.sent("PATCH /api/camera")[1]
-    assert "rtsp_url" not in sent and sent["password"] == "новый" and sent["onvif_port"] == 0, sent
+    # адрес и логин могли сменить с другого устройства, пока страница была открыта
+    assert srv.sent("PATCH /api/camera")[1] == {"password": "новый", "onvif_port": 0}, srv.requests
+
+
+def camera_without_stream(page, srv):
+    """камеру пропустили в мастере: «Сохранить» говорит, нашёлся ли поток"""
+    srv.camera = {"configured": False, "status": "not_configured"}
+    srv.custom["PATCH /api/camera"] = lambda r: answer(r, {"ok": True, "camera_found": False})
+    page.goto(f"{BASE}/admin")
+    page.get_by_label("IP-адрес").fill("10.0.0.7")
+    page.get_by_role("button", name="Сохранить", exact=True).click()
+    expect(page.get_by_text("поток камеры найти не удалось")).to_be_visible()
+    sent = srv.sent("PATCH /api/camera")[0]
+    assert sent == {"ip": "10.0.0.7"}, sent
 
 
 def rtsp_only_camera(page, srv):
@@ -380,6 +418,18 @@ def tab_recovers(page, srv):
     expect(page.get_by_text("это вы")).to_be_visible(timeout=10_000)
 
 
+def events_recover(page, srv):
+    """страница событий, открытая во время перезапуска сервера, оживает сама"""
+    srv.custom["GET /api/events"] = lambda r: answer(r, {"error": "База временно недоступна"}, 503)
+    page.goto(f"{BASE}/events")
+    expect(page.get_by_text("База временно недоступна")).to_be_visible()
+    assert page.get_by_text("событий нет").count() == 0
+    srv.events = [record(1, datetime.now() - timedelta(seconds=30), datetime.now())]
+    del srv.custom["GET /api/events"]
+    expect(page.get_by_role("link", name="Смотреть")).to_be_visible(timeout=10_000)
+    assert page.get_by_text("База временно недоступна").count() == 0
+
+
 def forget_archive(page, srv):
     """пропавший архив можно убрать из списка"""
     srv.custom["GET /api/storage"] = lambda r: answer(
@@ -396,9 +446,9 @@ def forget_archive(page, srv):
 SCENARIOS = [midnight_opens_next_day, finished_recording_plays_to_the_end, late_answer_is_ignored,
              new_choice_beats_the_end, lost_copy_continues, lost_copy_is_requested_again, same_moment_after_failure,
              network_loss_on_playlist, event_buttons,
-             autoplay_blocked, several_files, logout_failure, events_without_websocket,
-             only_changed_settings_are_sent, camera_form, rtsp_only_camera, video_settings, tab_recovers,
-             forget_archive]
+             autoplay_blocked, several_files, sleeping_phone_gets_its_file, logout_failure, events_without_websocket,
+             only_changed_settings_are_sent, camera_form, camera_without_stream, rtsp_only_camera, video_settings,
+             tab_recovers, events_recover, forget_archive]
 
 if __name__ == "__main__":
     only = sys.argv[2:]

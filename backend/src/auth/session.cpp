@@ -24,15 +24,16 @@ std::string extract_token(const crow::request& req) {
     return token;
 }
 
-std::string create_session(db::Database& db, int user_id) {
+std::string create_session(db::Database& db, int user_id, const std::string& password_hash) {
     return db.tx([&](pqxx::work& w) {
         // удаляем протухшие сессии заодно
         w.exec("DELETE FROM sessions WHERE expires_at < now()");
         const auto r = w.exec_params(
             "INSERT INTO sessions (user_id, expires_at) "
-            "VALUES ($1, now() + make_interval(secs => $2)) RETURNING id",
-            user_id, kSessionTtlSec);
-        return r[0]["id"].as<std::string>();
+            "SELECT id, now() + make_interval(secs => $2) FROM users "
+            "WHERE id = $1 AND enabled AND password_hash = $3 RETURNING id",
+            user_id, kSessionTtlSec, password_hash);
+        return r.empty() ? std::string() : r[0]["id"].as<std::string>();
     });
 }
 
@@ -43,8 +44,7 @@ void destroy_session(db::Database& db, const std::string& token) {
     });
 }
 
-std::optional<AuthUser> authenticate(const crow::request& req, db::Database& db) {
-    const std::string token = extract_token(req);
+std::optional<AuthUser> session_user(db::Database& db, const std::string& token) {
     if (token.empty()) return std::nullopt;
 
     // Сбой БД летит наружу и становится ответом 503. Ответ 401 здесь
@@ -62,6 +62,10 @@ std::optional<AuthUser> authenticate(const crow::request& req, db::Database& db)
                         r[0]["username"].as<std::string>(),
                         r[0]["role"].as<std::string>()};
     });
+}
+
+std::optional<AuthUser> authenticate(const crow::request& req, db::Database& db) {
+    return session_user(db, extract_token(req));
 }
 
 std::optional<AuthUser> require_user(const crow::request& req, db::Database& db) {

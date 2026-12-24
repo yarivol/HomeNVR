@@ -10,6 +10,7 @@
 #include <vector>
 #include <cstdlib>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 
@@ -21,6 +22,18 @@
 
 namespace api {
 namespace {
+
+struct NoAdminLeft : std::runtime_error {
+    NoAdminLeft() : std::runtime_error("В системе должен остаться хотя бы один администратор") {}
+};
+
+// В конце той же транзакции: двое администраторов могли снять права друг с друга одновременно,
+// и настраивать систему стало бы некому
+void require_admin_left(pqxx::work& w) {
+    if (w.exec("SELECT 1 FROM users u JOIN roles r ON r.id = u.role_id "
+               "WHERE r.name = 'ADMIN' AND u.enabled LIMIT 1").empty())
+        throw NoAdminLeft();
+}
 
 // ---------- Валидация значений настроек (H3 аудита) ----------
 // Раньше значения не проверялись: segment_duration_sec=0 → сегмент на каждом
@@ -331,13 +344,18 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetecto
                     if (v_enabled.has_value())
                         w.exec_params("UPDATE users SET enabled=$1, updated_at=now() WHERE id=$2",
                                       *v_enabled, id);
+                    // иначе после включения заработали бы и старые входы, в том числе с чужих устройств
+                    if (v_enabled == false) w.exec_params("DELETE FROM sessions WHERE user_id=$1", id);
                     if (v_role.has_value())
                         w.exec_params(
                             "UPDATE users SET role_id=(SELECT id FROM roles WHERE name=$1), "
                             "updated_at=now() WHERE id=$2", *v_role, id);
+                    require_admin_left(w);
                     return true;
                 });
                 if (!found) return json_error(404, "Пользователь не найден");
+            } catch (const NoAdminLeft& e) {
+                return json_error(409, e.what());
             } catch (const pqxx::broken_connection&) {
                 throw;
             } catch (const std::exception& e) {
@@ -357,10 +375,16 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetecto
             if (!admin) return json_error(403, "Требуются права администратора");
             if (admin->id == id) return json_error(400, "Нельзя удалить самого себя");
 
-            const bool deleted = db.tx([&](pqxx::work& w) {
-                return w.exec_params("DELETE FROM users WHERE id=$1", id).affected_rows() != 0;
-            });
-            if (!deleted) return json_error(404, "Пользователь не найден");
+            try {
+                const bool deleted = db.tx([&](pqxx::work& w) {
+                    const auto rows = w.exec_params("DELETE FROM users WHERE id=$1", id).affected_rows();
+                    require_admin_left(w);
+                    return rows != 0;
+                });
+                if (!deleted) return json_error(404, "Пользователь не найден");
+            } catch (const NoAdminLeft& e) {
+                return json_error(409, e.what());
+            }
             spdlog::info("user id={} deleted", id);
 
             crow::json::wvalue res;
