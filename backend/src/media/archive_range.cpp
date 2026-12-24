@@ -111,6 +111,28 @@ long long ArchiveRange::bytes() const {
     return b;
 }
 
+void ArchiveRange::limit_bytes(long long max) {
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        auto& p = parts[i];
+        if (p.size <= max) {
+            max -= p.size;
+            continue;
+        }
+        const double len = (p.out - p.in) * static_cast<double>(max) / static_cast<double>(p.size);
+        next_wall = p.wall_start + len;
+        p.out = p.in + len;
+        p.size = max;
+        // огрызок в долю секунды не нужен, его начнёт следующий кусок
+        if (i > 0 && len < kMinPartSec) {
+            next_wall = p.wall_start;
+            parts.resize(i);
+        } else {
+            parts.resize(i + 1);
+        }
+        return;
+    }
+}
+
 ArchiveRange find_range(db::Database& db, const std::string& recordings_path,
                         const std::string& start, const std::string& end) {
     ArchiveRange range;

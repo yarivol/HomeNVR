@@ -349,6 +349,7 @@ check "места нет совсем: просмотр отказан, база
 # иначе она доела бы диск до нуля, и база бы больше не поднялась
 check "запись остановлена, и об этом сказано" until_ok 20 body_has /api/storage '"disk_full":true'
 check "для базы держится запас" back test -s /data/thumbnails/.reserve
+check "запас не раздаётся как картинка" code_is /api/thumbnails/.reserve 404
 on_disk 'fallocate -l $(($(df -k /d | awk "END { print \$4 }") - 20480))K /d/fill3'
 check "диск забит до конца: запас отдан базе" until_ok 20 bash -c '! docker exec homenvr-backend test -e /data/thumbnails/.reserve'
 check "войти и поменять настройки можно" until_ok 20 grep -q '"ok":true' <(api -X PATCH $BASE/api/admin/settings -d '{"overwrite_enabled":false}')

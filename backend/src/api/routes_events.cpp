@@ -4,7 +4,6 @@
 #include <spdlog/spdlog.h>
 
 #include <filesystem>
-#include <fstream>
 
 #include "../auth/session.hpp"
 #include "common.hpp"
@@ -61,16 +60,8 @@ void register_events_routes(crow::SimpleApp& app, db::Database& db,
     ([&db, &thumbnails_path](const crow::request& req, const std::string& file) {
         if (!auth::require_user(req, db)) return crow::response(401);
 
-        // защита от path traversal
-        if (file.find("..") != std::string::npos || file.find('/') != std::string::npos)
-            return crow::response(400);
-
-        const auto path = std::filesystem::path(thumbnails_path) / file;
-        std::ifstream f(path, std::ios::binary);
-        if (!f) return crow::response(404);
-
-        std::string body((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        crow::response res(200, body);
+        auto res = file_response(thumbnails_path, file);
+        if (res.code != 200) return res;
         res.set_header("Content-Type", "image/jpeg");
         res.set_header("Cache-Control", "private, max-age=3600");
         return res;

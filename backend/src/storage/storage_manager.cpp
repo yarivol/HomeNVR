@@ -161,11 +161,13 @@ void StorageManager::enforce_limit(const Stats& s) {
         // периодический debug-снимок: помогает понять, почему очистка (не) сработала
         spdlog::debug("storage: занято {:.1f}% (архив {:.1f} ГБ), порог {:.0f}%",
                       s.usage_percent * 100, s.archive_bytes / 1073741824.0, threshold * 100);
+        nothing_to_delete_ = false;
         return;
     }
 
-    spdlog::warn("storage limit reached ({:.0f}%, threshold {:.0f}%), deleting oldest segments",
-                 s.usage_percent * 100, threshold * 100);
+    if (!nothing_to_delete_)  // иначе одна и та же строка каждые 10 секунд
+        spdlog::warn("storage limit reached ({:.0f}%, threshold {:.0f}%), deleting oldest segments",
+                     s.usage_percent * 100, threshold * 100);
 
     int deleted = 0, errors = 0;
     // Место считаем по удалённым файлам, а не по диску: btrfs и ZFS освобождают
@@ -210,6 +212,7 @@ void StorageManager::enforce_limit(const Stats& s) {
             usage -= static_cast<double>(size) / static_cast<double>(s.total_bytes);
     }
 
+    nothing_to_delete_ = deleted == 0 && errors == 0;
     if (deleted > 0)
         spdlog::info("storage cleanup: {} segments deleted, usage now {:.1f}%",
                      deleted, usage * 100);

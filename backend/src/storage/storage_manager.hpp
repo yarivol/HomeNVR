@@ -69,4 +69,5 @@ private:
     std::thread thread_;
     bool warned_ = false;
     bool critical_ = false;
+    bool nothing_to_delete_ = false;  // места нет, но и удалять уже нечего
 };

@@ -278,6 +278,30 @@ void test_probe_file() {
     std::system(("rm -rf " + dir).c_str());
 }
 
+void test_limit_bytes() {
+    const auto make = [] {
+        media::ArchiveRange r;
+        r.parts = {{"a", 10, 110, 1000, 300, 100}, {"b", 0, 100, 1200, 100, 200}};
+        return r;
+    };
+    auto r = make();
+    r.limit_bytes(300);  // влезает целиком
+    CHECK(r.parts.size() == 2 && r.next_wall == 0);
+
+    r = make();
+    r.limit_bytes(200);  // половина второго куска
+    CHECK(r.parts.size() == 2 && r.parts[1].out == 50 && r.next_wall == 1250 && r.bytes() == 200);
+
+    r = make();
+    r.limit_bytes(50);  // половина первого, он начинается не с нуля
+    CHECK(r.parts.size() == 1 && r.parts[0].out == 60 && r.next_wall == 1050);
+
+    r = make();
+    r.next_wall = 1300;  // дальше другой формат, но обрезали раньше
+    r.limit_bytes(100);  // ровно первый кусок: огрызок второго не нужен
+    CHECK(r.parts.size() == 1 && r.parts[0].out == 110 && r.next_wall == 1200);
+}
+
 void test_dates() {
     CHECK(api::clean_username("  Ваня ") == "Ваня");
     CHECK(api::clean_username(" \t").empty());
@@ -313,6 +337,7 @@ int main() {
     test_probe_file();
     test_crypto();
     test_process();
+    test_limit_bytes();
     test_dates();
     std::printf("unit: %d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;

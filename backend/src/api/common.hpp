@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <utility>
@@ -14,6 +16,25 @@ inline crow::response json_error(int code, const std::string& msg) {
     crow::json::wvalue res;
     res["error"] = msg;
     return crow::response(code, res);
+}
+
+// Отдаёт файл из папки. Путь наружу — 400, служебные файлы (имя с точки) и папки — 404
+inline crow::response file_response(const std::filesystem::path& dir, const std::string& file) {
+    if (file.find("..") != std::string::npos || file.find('/') != std::string::npos)
+        return crow::response(400);
+    std::error_code ec;
+    const auto path = dir / file;
+    if (file.starts_with('.') || !std::filesystem::is_regular_file(path, ec)) return crow::response(404);
+    const auto size = std::filesystem::file_size(path, ec);
+    std::ifstream f(path, std::ios::binary);
+    if (ec || !f) return crow::response(404);
+
+    std::string body(size, '\0');
+    f.read(body.data(), static_cast<std::streamsize>(size));
+    body.resize(static_cast<std::size_t>(f.gcount()));
+    crow::response res(200);
+    res.body = std::move(body);  // сегмент 4K весит мегабайты, лишняя копия ни к чему
+    return res;
 }
 
 // Тело запроса, если это JSON-объект; иначе пустое значение (false). У null,

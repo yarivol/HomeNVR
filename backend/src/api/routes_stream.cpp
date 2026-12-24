@@ -8,7 +8,6 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <random>
 #include <utility>
 #include <vector>
@@ -23,18 +22,14 @@ namespace api {
 namespace {
 
 constexpr double kMaxSessionSec = 2 * 3600;
+// Обычная камера пишет столько за десять минут, а 4K за две-три. Готовить больше за раз
+// значит заставлять ждать: на слабой машине 10 минут 4K собирались 9 секунд
+constexpr long long kMaxSessionBytes = 300LL * 1024 * 1024;
 
-// Отдаёт файл из разрешённой директории (защита от path traversal)
+// Плейлист или кусок видео
 crow::response serve_file(const std::string& dir, const std::string& file) {
-    if (file.find("..") != std::string::npos || file.find('/') != std::string::npos)
-        return crow::response(400);
-
-    const auto path = std::filesystem::path(dir) / file;
-    std::ifstream f(path, std::ios::binary);
-    if (!f) return crow::response(404);
-
-    std::string body((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    crow::response res(200, body);
+    auto res = file_response(dir, file);
+    if (res.code != 200) return res;
 
     if (file.ends_with(".m3u8")) {
         res.set_header("Content-Type", "application/vnd.apple.mpegurl");
@@ -178,6 +173,7 @@ void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& ex
             // сессия — копия видео на диске; длинные периоды плеер берёт кусками
             if (range.duration() > kMaxSessionSec)
                 return json_error(400, "Период для просмотра слишком длинный (максимум 2 часа)");
+            range.limit_bytes(kMaxSessionBytes);
 
             if (!make_room(hls_path, range.bytes())) {
                 spdlog::error("archive session: мало места в {}", hls_path);

@@ -21,9 +21,10 @@ struct ArchiveRange {
     std::vector<RangePart> parts;
     std::string codec;     // видеокодек, один на все куски
     std::string format;    // и формат целиком, см. VideoInfo
-    double next_wall = 0;  // дальше камера писала в другом формате: там начинать новый кусок
+    double next_wall = 0;  // здесь начинать следующий кусок: сменился формат или кусок обрезан
     double duration() const;
     long long bytes() const;  // оценка объёма результата
+    void limit_bytes(long long max);  // обрезать конец, если результат больше
 };
 
 // Бросает std::invalid_argument, если период некорректен.
