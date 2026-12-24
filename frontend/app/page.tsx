@@ -75,6 +75,7 @@ export default function HomePage() {
     // подстраховка на случай, если WebSocket не проходит через чужой прокси
     const poll = setInterval(() => {
       loadCamera();
+      loadEvents();
       loadStorage();
     }, REFRESH_MS);
 

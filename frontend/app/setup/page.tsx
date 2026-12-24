@@ -41,7 +41,10 @@ export default function SetupPage() {
       setTestResult("");
     },
   });
-  const camera = { ...cam, ip: cam.ip.trim(), onvif_port: onvifPort(cam.onvif_port) };
+  const camera = {
+    ...cam, ip: cam.ip.trim(), onvif_port: onvifPort(cam.onvif_port),
+    rtsp_url: cam.rtsp_url.trim(), rtsp_sub_url: cam.rtsp_sub_url.trim(),
+  };
   const hasCamera = camera.ip !== "" || camera.rtsp_url !== "";
 
   async function test() {

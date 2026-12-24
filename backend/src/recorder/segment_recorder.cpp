@@ -242,6 +242,7 @@ void SegmentRecorder::run() {
     bool retried = false;
     while (running_) {
         reload_requested_ = false;
+        writer_.flush_pending();
 
         const std::string url = current_url();
         if (url.empty()) {
@@ -371,11 +372,16 @@ bool SegmentRecorder::record_session(const std::string& url, bool by_motion) {
             continue;
         }
 
+        if (key) writer_.flush_pending();
         if (paused) {
             const long long now = avx::Interrupt::now_ms();
             if (!key || now < retry_ms) continue;
             retry_ms = now + 5000;
-            if (!media::can_record(root_, true)) continue;
+            // запас побольше нужен только после переполнения, чтобы запись не мигала на границе
+            if (!media::can_record(root_, no_space_)) {
+                no_space_ = true;
+                continue;
+            }
             paused = false;
             if (no_space_.exchange(false)) spdlog::info("recorder: место на диске появилось, запись продолжается");
             if (by_motion) state_ = kArmed;

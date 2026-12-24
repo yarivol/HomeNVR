@@ -14,7 +14,8 @@ enum class Audio { None, Silent, Playing };
 // codec — сюда записать название видеокодека (h264, hevc).
 // audio — есть ли звук на самом деле: бывает, что он объявлен, а микрофон выключен.
 // rejected — камера ответила, но логин или пароль ей не подошёл.
-// error — код ошибки подключения из libav, 0 — подключиться удалось.
+// error — код ошибки подключения из libav, 0 — подключиться удалось. Код 403 двусмысленный:
+// одни камеры отвечают им на неверный пароль, другие, когда у них кончились места, см. no_places().
 bool probe(const std::string& url, int timeout_sec = 10,
            const std::atomic<bool>* keep_running = nullptr, std::string* codec = nullptr,
            bool* rejected = nullptr, Audio* audio = nullptr, int* error = nullptr);

@@ -190,6 +190,7 @@ ArchiveRange find_range(db::Database& db, const std::string& recordings_path,
     if (!range.parts.empty() && range.parts.front().in > 0) {
         auto& p = range.parts.front();
         const double key = keyframe_before(p.path, p.in);
+        p.size = static_cast<long long>(static_cast<double>(p.size) * (p.out - key) / (p.out - p.in));
         p.wall_start -= p.in - key;
         p.in = key;
     }
@@ -215,7 +216,9 @@ bool render(const ArchiveRange& range, const std::string& list_file,
             const std::atomic<bool>* keep_running) {
     {
         std::ofstream f(list_file);
-        f << std::fixed << std::setprecision(3);
+        // Микросекунды: опорный кадр в 2.333333, округлённый до 2.333, оказывался позже начала,
+        // и ffmpeg отматывал ещё на один интервал назад
+        f << std::fixed << std::setprecision(6);
         for (const auto& p : range.parts) {
             f << "file '" << p.path << "'\n";
             if (p.in > 0) f << "inpoint " << p.in << "\n";

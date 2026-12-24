@@ -28,9 +28,9 @@ inline Miss miss_of(int averror) {
     switch (averror) {
         case AVERROR_HTTP_BAD_REQUEST:
         case AVERROR_HTTP_UNAUTHORIZED:
-        case AVERROR_HTTP_FORBIDDEN:
         case AVERROR_HTTP_NOT_FOUND:
             return Miss::Broken;
+        // 403 сюда не входит: так некоторые камеры отвечают, когда все места заняты
         case AVERROR(ECONNREFUSED):
         case AVERROR(ETIMEDOUT):
         case AVERROR(EHOSTUNREACH):
@@ -41,6 +41,12 @@ inline Miss miss_of(int averror) {
         default:
             return Miss::Refused;
     }
+}
+
+// Камера ответила 403. Если в это же время она отдаёт нам видео по другому подключению, с паролем
+// всё в порядке: у неё просто кончились места
+inline bool no_places(int averror, long long others_ms, long long now = avx::Interrupt::now_ms()) {
+    return averror == AVERROR_HTTP_FORBIDDEN && others_ms > 0 && now - others_ms < 60'000;
 }
 
 class ConnectionSharing {
@@ -103,6 +109,12 @@ public:
         block_ms_ = kBlockMs;
     }
 
+    // К камере подключается кто-то, кроме рекордера
+    void knock() {
+        std::lock_guard lock(mutex_);
+        knock_ms_ = clock_();
+    }
+
     // dropped — подключение оборвалось, а не закрыто нами из-за смены настроек
     void recorder_lost(bool dropped) {
         bool pushed_out = false;
@@ -112,16 +124,26 @@ public:
             ++drops_;
             if (!dropped) return;
             const long long now = clock_();
-            // бывает, что камера не отказывает новому, а выкидывает того, кто уже подключён:
-            // запись, эфир и движение без конца выбивали бы друг друга
+            // Бывает, что камера не отказывает новому, а выкидывает того, кто уже подключён:
+            // запись, эфир и движение без конца выбивали бы друг друга. Обрыв, перед которым
+            // никто не подключался, не в счёт: это просто плохая связь с камерой
+            if (now > knock_ms_ + kKnockMs) return;
             std::erase_if(recent_drops_, [&](long long at) { return at < now - kDropsMs; });
             recent_drops_.push_back(now);
             if (recent_drops_.size() >= kDropsLimit) {
                 recent_drops_.clear();
                 pushed_out = true;
+                evicts_ = std::max(evicts_, 1);
+                recheck_every_ms_ = kRecheckMaxMs;  // проверка места тоже выбивает запись
             }
         }
         if (pushed_out) refused("запись");
+    }
+
+    // Новое подключение выбивает прежнее: без нужды к такой камере не подключаемся
+    bool evicts() const {
+        std::lock_guard lock(mutex_);
+        return evicts_ > 0;
     }
 
     // Сколько раз рекордер терял камеру: проверка места не должна его выбивать
@@ -154,7 +176,7 @@ public:
     // изредка проверяем, не пустит ли камера ещё одно подключение
     bool recheck_due() const {
         std::lock_guard lock(mutex_);
-        return level_ != kSeparate && recorder_in_ && clock_() >= recheck_ms_;
+        return level_ != kSeparate && recorder_in_ && evicts_ < 2 && clock_() >= recheck_ms_;
     }
 
     void recheck_done(bool spare) {
@@ -164,9 +186,12 @@ public:
             if (level_ == kSeparate) return;
             const long long now = clock_();
             if (!spare) {
+                if (evicts_) evicts_ = 2;  // подтвердилось, больше не пробуем
                 postpone_recheck(now);
                 return;
             }
+            if (evicts_) recheck_every_ms_ = kRecheckMs;
+            evicts_ = 0;
             live = level_ == kLiveFromRecorder;
             level_ = live ? kMotionFromLive : kSeparate;
             changed_ms_ = now;
@@ -185,6 +210,7 @@ public:
         block_ms_ = kBlockMs;
         recheck_every_ms_ = kRecheckMs;
         recent_drops_.clear();
+        evicts_ = 0;
         wait_for_recorder();
     }
 
@@ -194,7 +220,7 @@ private:
     static constexpr long long kRecheckMs = 300'000, kRecheckMaxMs = 21'600'000;
     // четыре ответа «нет такого потока» или пять минут других отказов
     static constexpr int kBrokenWeight = 8, kGiveUpWeight = 32;
-    static constexpr long long kDropsMs = 180'000;
+    static constexpr long long kDropsMs = 180'000, kKnockMs = 15'000;
     static constexpr std::size_t kDropsLimit = 3;
 
     void wait_for_recorder() {
@@ -217,6 +243,8 @@ private:
     int recorder_misses_ = 0, recorder_misses_weight_ = 0;
     long long waiting_since_ms_;
     int drops_ = 0;
+    int evicts_ = 0;  // 1 — похоже, что выбивает, 2 — проверено
+    long long knock_ms_ = -kKnockMs;
     std::vector<long long> recent_drops_;
     std::function<void(bool)> on_change_;
 };

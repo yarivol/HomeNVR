@@ -25,8 +25,9 @@ namespace {
 constexpr int kMaxWriteErrors = 25;
 // больше — это уже не накопившийся буфер, а врущие метки времени камеры
 constexpr double kMaxStartFixSec = 10;
-// к этому моменту накопившийся буфер уже разобран и начало сегмента известно точно
-constexpr std::int64_t kStartSettledUs = 3'000'000;
+// Через столько после открытия файла накопившийся буфер уже разобран, и начало сегмента известно
+// точно. Считать это по меткам кадров нельзя: у камеры с молчащим микрофоном в буфере 5 с видео
+constexpr auto kStartSettled = std::chrono::seconds(3);
 // видео закончилось раньше закрытия файла: камера молчала до таймаута чтения
 constexpr double kMaxTailSec = 2;
 
@@ -240,7 +241,7 @@ bool SegmentWriter::write(const AVPacket* src) {
         const double start = unix_now() - rel_us / 1e6;
         if (start < meta_.started && meta_.started - start < kMaxStartFixSec) meta_.started = start;
         video_end_us_ = std::max(video_end_us_, rel_us);
-        if (!start_saved_ && rel_us >= kStartSettledUs) {
+        if (!start_saved_ && std::chrono::steady_clock::now() - opened_ >= kStartSettled) {
             start_saved_ = true;
             save(meta_);
         }
@@ -278,8 +279,9 @@ void SegmentWriter::close() {
     const auto full = fs::path(root_) / meta_.path;
     std::error_code ec;
     const auto size = fs::file_size(full, ec);
-    if (ec || size == 0 || !started_) {
-        // ни одного кадра — пустышка в архиве не нужна
+    const bool gone = ec == std::errc::no_such_file_or_directory;
+    if (gone || !started_ || (!ec && size == 0)) {
+        // Ни одного кадра — пустышка в архиве не нужна. Другая ошибка диска не повод удалять видео
         fs::remove(full, ec);
         if (meta_.id) {
             try {
@@ -292,7 +294,7 @@ void SegmentWriter::close() {
         }
         return;
     }
-    meta_.size = static_cast<long long>(size);
+    meta_.size = ec ? 0 : static_cast<long long>(size);
     meta_.ended = unix_now();
     // Камера пропала: файл закрывается через десятки секунд после последнего
     // кадра, и архив обещал бы видео, которого нет
@@ -333,6 +335,13 @@ bool SegmentWriter::save(Meta& m) {
         spdlog::error("recorder: db save failed: {}", e.what());
         return false;
     }
+}
+
+void SegmentWriter::flush_pending() {
+    const auto now = std::chrono::steady_clock::now();
+    if (pending_.empty() || now < next_flush_) return;
+    next_flush_ = now + std::chrono::seconds(10);
+    retry_pending();
 }
 
 void SegmentWriter::retry_pending() {

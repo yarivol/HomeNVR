@@ -143,7 +143,6 @@ int main() {
 
     cam.set_url_provider([camera_url] { return camera_url(false); });
     cam.set_alive_check([&recorder] { return recorder.receiving(); });
-    cam.set_sharing(&sharing);
     cam.set_event_callback([&ws_hub, &recorder](const std::string& event, const std::string& payload) {
         if (event == "camera.connected") recorder.camera_found();
         ws_hub.broadcast(event, payload);
@@ -174,7 +173,9 @@ int main() {
     live.set_camera_alive([&recorder] { return recorder.receiving(); });
     live.set_audio_steady([&recorder] { return recorder.audio_steady_sec(); });
 
-    recorder.set_sharing(&sharing, [&motion, &live] { return std::max(motion.last_camera_ms(), live.last_camera_ms()); },
+    const auto others_ms = [&motion, &live] { return std::max(motion.last_camera_ms(), live.last_camera_ms()); };
+    cam.set_sharing(&sharing, others_ms);
+    recorder.set_sharing(&sharing, others_ms,
                          [&motion] { return motion.lag_sec(); });
     motion.set_sharing(&sharing, [&recorder, &live] { return std::max(recorder.last_packet_ms(), live.last_camera_ms()); },
                        [&live] { return live.unplayable_codec().empty() ? live.playlist() : ""; }, &recorder.motion_tap());

@@ -30,6 +30,9 @@ public:
     bool write(const AVPacket* pkt);
 
     void close();
+    // Сегмент закрылся, пока база лежала. Следующего можно ждать часами (запись по движению),
+    // и всё это время архив показывал бы, что запись ещё идёт
+    void flush_pending();
     bool is_open() const { return out_ != nullptr; }
     bool disk_failed() const { return syncer_.failed(); }  // видео не доходит до диска
     bool disk_stuck() const { return syncer_.stuck(); }    // и даже не отвечает
@@ -78,4 +81,5 @@ private:
 
     Meta meta_;
     std::vector<Meta> pending_;  // закрытые сегменты, не попавшие в БД
+    std::chrono::steady_clock::time_point next_flush_{};
 };

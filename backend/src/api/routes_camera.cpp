@@ -192,6 +192,20 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                 db.tx([&](pqxx::work& w) {
                     // камера одна — строка с id=1 создаётся при первом сохранении
                     w.exec("INSERT INTO camera (id) VALUES (1) ON CONFLICT (id) DO NOTHING");
+                    const auto old_ip = w.exec("SELECT ip_address FROM camera WHERE id=1")[0][0].as<std::string>("");
+                    if (v_ip && *v_ip != old_ip)
+                        for (const bool is_sub : {false, true}) {
+                            // иначе запись шла бы со старого адреса, а на нём уже может быть другая камера
+                            if ((is_sub ? v_rtsp_sub : v_rtsp).has_value()) continue;
+                            const auto r = w.exec_params("SELECT rtsp_url_encrypted FROM camera_profiles "
+                                                         "WHERE camera_id=1 AND is_substream=$1", is_sub);
+                            const auto url = r.empty() ? std::nullopt : crypto::try_decrypt(r[0][0].as<std::string>(), key_hex);
+                            if (!url) continue;
+                            const auto moved = rtsp::moved(*url, old_ip, *v_ip);
+                            if (moved != *url)
+                                w.exec_params("UPDATE camera_profiles SET rtsp_url_encrypted=$1 "
+                                              "WHERE camera_id=1 AND is_substream=$2", crypto::encrypt(moved, key_hex), is_sub);
+                        }
 
                     if (v_name.has_value())
                         w.exec_params("UPDATE camera SET name=$1, updated_at=now() WHERE id=1", *v_name);
@@ -275,9 +289,14 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
             }
             if (c.port < 1 || c.port > 65535) return json_error(400, kPortError);
             const bool same_camera = saved && saved->ip == c.ip;
-            const std::string recorded = same_camera ? saved_url(db, key_hex, false) : "";
-            if (rtsp_url.empty()) rtsp_url = recorded;
-            if (same_camera && sub_url.empty()) sub_url = saved_url(db, key_hex, true);
+            const std::string recorded = saved_url(db, key_hex, false);
+            // Проверяем то, что и будет работать после сохранения: сменился только IP, значит,
+            // прежние потоки на новом адресе
+            const auto after_save = [&](const std::string& url) {
+                return saved && !same_camera ? rtsp::moved(url, saved->ip, c.ip) : url;
+            };
+            if (rtsp_url.empty()) rtsp_url = after_save(recorded);
+            if (sub_url.empty()) sub_url = after_save(saved_url(db, key_hex, true));
             if (c.ip.empty() && rtsp_url.empty())
                 return json_error(400, "Укажите IP-адрес камеры или RTSP URL");
             for (const auto& url : {rtsp_url, sub_url})
@@ -314,10 +333,15 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
             if (!rtsp_url.empty()) {
                 std::string codec;
                 bool rejected = false;
-                bool ok = rtsp::probe(rtsp::with_credentials(rtsp_url, c.user, c.pass), 10, nullptr, &codec, &rejected);
-                // Камера не пустила лишнее подключение, но этот самый поток сейчас пишется
-                const bool recording = !ok && !rejected && same_camera && rtsp_url == recorded &&
-                                       c.user == saved->user && c.pass == saved->pass && cam.state_str() == "connected";
+                int error = 0;
+                // Этот самый поток сейчас пишется
+                const bool same_stream = same_camera && rtsp_url == recorded && c.user == saved->user &&
+                                         c.pass == saved->pass && cam.state_str() == "connected";
+                const bool skip = same_stream && cam.evicts();
+                bool ok = !skip && rtsp::probe(rtsp::with_credentials(rtsp_url, c.user, c.pass), 10, nullptr, &codec, &rejected, nullptr, &error);
+                // и лишнее подключение камера не пустила или пустила бы вместо записи
+                if (same_stream && error == AVERROR_HTTP_FORBIDDEN) rejected = false;
+                const bool recording = skip || (!ok && !rejected && same_stream);
                 ok = ok || recording;
                 res["rtsp"]["ok"] = ok;
                 res["rtsp"]["rejected"] = rejected;
@@ -491,6 +515,8 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
             // базовая sanity-валидация даже без опций камеры
             if (new_w < 0 || new_h < 0 || new_fps < 0 || new_br < 0)
                 return json_error(400, "Значения не могут быть отрицательными");
+            if ((v_fps && !new_fps && cfg.fps) || (v_br && !new_br && cfg.bitrate_kbps))
+                return json_error(400, "Укажите FPS и битрейт больше нуля");
 
             // валидация по опциям камеры, если она их отдаёт
             VideoEncoderOptions opts;

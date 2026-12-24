@@ -19,13 +19,18 @@ interface Props {
   videoRef?: React.RefObject<HTMLVideoElement | null>;
   onTime?: (sec: number) => void;
   onEnded?: () => void;
+  onFail?: () => void; // это видео больше не заиграет, нужен новый src
+  onLost?: () => void; // видео шло, но его убрали с сервера
 }
 
-export default function HlsPlayer({ src, live = false, controls = true, rate = 1, startAt = 0, videoRef, onTime, onEnded }: Props) {
+export default function HlsPlayer({ src, live = false, controls = true, rate = 1, startAt = 0, videoRef, onTime, onEnded, onFail, onLost }: Props) {
   const ownRef = useRef<HTMLVideoElement>(null);
   const ref = videoRef ?? ownRef;
   const [ready, setReady] = useState(false);
   const [error, setError] = useState("");
+  const [blocked, setBlocked] = useState(false); // браузер ждёт нажатия, прежде чем играть
+  const handlers = useRef({ onFail, onLost });
+  handlers.current = { onFail, onLost };
   const [aspect, setAspect] = useState(16 / 9);
 
   useEffect(() => {
@@ -33,13 +38,25 @@ export default function HlsPlayer({ src, live = false, controls = true, rate = 1
     if (!video) return;
     setReady(false);
     setError("");
+    setBlocked(false);
 
+    let worked = false;
+    const fail = (text: string) => {
+      setError(text);
+      handlers.current.onFail?.();
+    };
+    // копию для просмотра сервер хранит не вечно: после долгой паузы её уже нет
+    const lost = () => {
+      if (worked && handlers.current.onLost) handlers.current.onLost();
+      else fail("Запись больше недоступна, выберите время заново");
+    };
     let retry: ReturnType<typeof setTimeout> | undefined;
     const later = (fn: () => void) => {
       clearTimeout(retry);
       retry = setTimeout(fn, RETRY_MS);
     };
-    const play = () => video.play().catch(() => {});
+    // iPhone в режиме энергосбережения и строгие настройки браузера не дают видео начаться самому
+    const play = () => video.play().catch((e) => setBlocked(e?.name === "NotAllowedError"));
     // Эфир обязан идти сам: если картинка встала без ошибки, начинаем заново
     const watch = (restart: () => void) => {
       let last = -1;
@@ -70,6 +87,7 @@ export default function HlsPlayer({ src, live = false, controls = true, rate = 1
       hls.on(Hls.Events.MANIFEST_PARSED, play);
       hls.on(Hls.Events.FRAG_BUFFERED, () => {
         mediaErrors = 0;
+        worked = true;
       });
       // Автовосстановление (ТЗ §57): камера может отваливаться и возвращаться,
       // плеер не должен требовать F5
@@ -80,22 +98,28 @@ export default function HlsPlayer({ src, live = false, controls = true, rate = 1
           data.details === d.BUFFER_ADD_CODEC_ERROR ||
           data.details === d.BUFFER_INCOMPATIBLE_CODECS_ERROR
         ) {
-          setError(CODEC_ERROR);
+          fail(CODEC_ERROR);
           hls.stopLoad();
+          return;
+        }
+        const code = data.response?.code ?? 0;
+        // сам hls.js повторял бы запрос ещё полминуты
+        if (!live && code >= 400 && code < 500) {
+          hls.stopLoad();
+          lost();
           return;
         }
         if (!data.fatal) return;
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
           if (++mediaErrors <= 3) hls.recoverMediaError();
-          else setError("Не удалось воспроизвести видео");
+          else fail("Не удалось воспроизвести видео");
           return;
         }
         // сразу после старта трансляции плейлиста ещё нет (404). startLoad()
         // без загруженного плейлиста ничего не делает — нужен loadSource
         if (live) later(() => hls.loadSource(src));
-        // 404: копию для просмотра уже убрали (пауза дольше двух часов)
-        else if (data.details === d.MANIFEST_LOAD_ERROR || data.response?.code === 404)
-          setError("Запись больше недоступна, выберите время заново");
+        else if (data.details === d.MANIFEST_LOAD_ERROR || data.details === d.MANIFEST_LOAD_TIMEOUT)
+          later(() => hls.loadSource(src));
         else later(() => hls.startLoad());
       });
       const watchdog = live ? watch(() => hls.loadSource(src)) : undefined;
@@ -112,12 +136,14 @@ export default function HlsPlayer({ src, live = false, controls = true, rate = 1
         play();
       };
       const toStart = () => {
+        worked = true;
         if (startAt > 0) video.currentTime = startAt;
       };
       video.addEventListener("loadedmetadata", toStart);
       const onError = () => {
         if (live) later(load);
-        else setError("Не удалось воспроизвести видео");
+        else if (worked && handlers.current.onLost) lost();
+        else fail("Не удалось воспроизвести видео");
       };
       video.addEventListener("error", onError);
       load();
@@ -154,7 +180,10 @@ export default function HlsPlayer({ src, live = false, controls = true, rate = 1
           const v = e.currentTarget;
           if (v.videoWidth && v.videoHeight) setAspect(v.videoWidth / v.videoHeight);
         }}
-        onPlaying={() => setReady(true)}
+        onPlaying={() => {
+          setReady(true);
+          setBlocked(false);
+        }}
         onLoadedData={() => setReady(true)}
         onTimeUpdate={(e) => onTime?.(e.currentTarget.currentTime)}
         onEnded={onEnded}
@@ -163,6 +192,15 @@ export default function HlsPlayer({ src, live = false, controls = true, rate = 1
         <p className="absolute inset-0 flex items-center justify-center bg-neutral-900 p-6 text-center text-sm text-neutral-200">
           {error}
         </p>
+      ) : blocked ? (
+        // z-10: в редакторе зон поверх видео лежит слой для рисования
+        <button
+          type="button"
+          className="absolute inset-0 z-10 flex items-center justify-center text-white"
+          onClick={() => ref.current?.play().catch(() => {})}
+        >
+          <span className="rounded-xl bg-neutral-900/80 px-5 py-3">Включить видео</span>
+        </button>
       ) : (
         !ready && (
           <p className="pointer-events-none absolute inset-0 flex items-center justify-center text-sm text-neutral-400">

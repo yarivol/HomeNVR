@@ -8,8 +8,6 @@
 
 #include <chrono>
 #include <cmath>
-#include <cstdio>
-#include <ctime>
 #include <filesystem>
 #include <optional>
 #include <algorithm>
@@ -21,6 +19,7 @@ extern "C" {
 }
 
 #include "../media/archive_range.hpp"
+#include "segment_path.hpp"
 
 namespace fs = std::filesystem;
 
@@ -38,23 +37,7 @@ constexpr auto kOrphanAge = std::chrono::minutes(5);
 constexpr off_t kReserveFile = 64 * 1024 * 1024;
 constexpr int kMaxDeleteErrors = 3;  // столько файлов не удалилось — дело в диске
 constexpr int kAdoptPerCycle = 500;  // большой архив возвращаем порциями
-// время изменения файла и время в его имени расходятся — архив копировали,
-// верим имени
-constexpr double kMaxMtimeSkewSec = 180;
-
-// Начало записи для файла camera/ГГГГ/ММ/ДД/ЧЧ/ЧЧММ.mp4
-double orphan_start(const std::string& rel, double by_mtime) {
-    std::tm t{};
-    int hour_dir = 0;
-    if (std::sscanf(rel.c_str(), "camera/%4d/%2d/%2d/%2d/%2d%2d", &t.tm_year, &t.tm_mon, &t.tm_mday,
-                    &hour_dir, &t.tm_hour, &t.tm_min) != 6)
-        return by_mtime;
-    t.tm_year -= 1900;
-    t.tm_mon -= 1;
-    t.tm_isdst = -1;
-    const auto by_name = static_cast<double>(std::mktime(&t));
-    return std::abs(by_mtime - by_name) > kMaxMtimeSkewSec ? by_name : by_mtime;
-}
+constexpr char kMissingKey[] = "archive_missing_up_to";
 }  // namespace
 
 StorageManager::StorageManager(db::Database& db, std::string recordings_path, std::string thumbnails_path,
@@ -79,14 +62,69 @@ void StorageManager::detect_missing_archive() {
         });
         if (last_id == 0) return;
         std::error_code ec;
+
+        // Диска не было уже в прошлый раз. На системном с тех пор есть новые видео, поэтому
+        // смотрим на прежние: иначе первый же перезапуск прятал бы предупреждение
+        const auto known = static_cast<long long>(setting_double(kMissingKey, 0));
+        if (known > 0) {
+            if (!archive_returned(known)) {
+                missing_up_to_id_ = known;
+                spdlog::error("archive: прежних видео на диске всё ещё нет, проверьте, подключён ли диск с архивом");
+                return;
+            }
+            save_missing(0);
+            spdlog::info("archive: прежние видео снова на месте");
+        }
         for (fs::recursive_directory_iterator it(recordings_path_, ec), end; !ec && it != end;
              it.increment(ec))
-            if (it->path().extension() == ".mp4") return;
+            if (storage::is_segment(it->path().lexically_relative(recordings_path_).generic_string())) return;
         missing_up_to_id_ = last_id;
+        save_missing(last_id);
         spdlog::error("archive: на диске нет ни одного прежнего видео, проверьте, подключён ли диск с архивом");
     } catch (const std::exception& e) {
         spdlog::error("archive check failed: {}", e.what());
     }
+}
+
+// Есть ли на диске хоть одно видео из записей не новее id (или таких записей уже нет)
+bool StorageManager::archive_returned(long long id) {
+    const auto old = db_.tx([&](pqxx::work& w) {
+        std::vector<std::string> paths;
+        for (const auto& row : w.exec_params("SELECT file_path FROM recordings WHERE id <= $1 "
+                                             "AND ended_at IS NOT NULL ORDER BY id DESC", id))
+            paths.push_back(row[0].as<std::string>());
+        return paths;
+    });
+    return old.empty() || std::any_of(old.begin(), old.end(), [&](const std::string& p) {
+        std::error_code ec;
+        return fs::exists(fs::path(recordings_path_) / p, ec);
+    });
+}
+
+void StorageManager::save_missing(long long id) {
+    db_.tx([&](pqxx::work& w) {
+        w.exec_params("INSERT INTO system_settings (key, value) VALUES ($1, to_jsonb($2::bigint)) "
+                      "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()",
+                      kMissingKey, id);
+    });
+}
+
+bool StorageManager::forget_missing() {
+    const long long id = missing_up_to_id_;
+    if (id == 0) return true;
+    if (archive_returned(id)) {  // диск подключили, пока страница была открыта
+        save_missing(0);
+        missing_up_to_id_ = 0;
+        return false;
+    }
+    const auto rows = db_.tx([&](pqxx::work& w) {
+        return w.exec_params("DELETE FROM recordings WHERE id <= $1 AND ended_at IS NOT NULL", id).affected_rows();
+    });
+    save_missing(0);
+    missing_up_to_id_ = 0;
+    spdlog::warn("archive: прежний архив забыт, записей удалено: {}", rows);
+    cleanup_old_events(true);
+    return true;
 }
 
 void StorageManager::stop() {
@@ -119,11 +157,12 @@ StorageManager::Stats StorageManager::collect() {
 
     try {
         db_.tx([&](pqxx::work& w) {
-            const auto r = w.exec(
-                "SELECT COALESCE(SUM(file_size),0) AS archive, "
+            // видео с неподключённого диска здесь места не занимают
+            const auto r = w.exec_params(
+                "SELECT COALESCE(SUM(file_size) FILTER (WHERE id > $1),0) AS archive, "
                 "  to_char(MIN(started_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS oldest, "
                 "  to_char(MAX(started_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS newest "
-                "FROM recordings");
+                "FROM recordings", missing_up_to_id_.load());
             s.archive_bytes = r[0]["archive"].as<long long>();
             if (!r[0]["oldest"].is_null()) s.oldest_recording = r[0]["oldest"].as<std::string>();
             if (!r[0]["newest"].is_null()) s.newest_recording = r[0]["newest"].as<std::string>();
@@ -182,8 +221,10 @@ void StorageManager::enforce_limit(const Stats& s) {
         auto oldest = db_.tx([&](pqxx::work& w) -> std::optional<std::pair<long long, std::string>> {
             const auto r = w.exec_params(
                 "SELECT id, file_path FROM recordings "
-                "WHERE camera_id=1 AND ended_at IS NOT NULL AND id > $2 ORDER BY started_at, id LIMIT 1 OFFSET $1",
-                errors, missing_up_to_id_.load());
+                "WHERE camera_id=1 AND ended_at IS NOT NULL AND id > $2 "
+                "AND ($3::float8 = 0 OR started_at <= to_timestamp($3::float8)) "
+                "ORDER BY started_at, id LIMIT 1 OFFSET $1",
+                errors, missing_up_to_id_.load(), adopted_until_);
             if (r.empty()) return std::nullopt;
             return std::make_pair(r[0]["id"].as<long long>(),
                                   r[0]["file_path"].as<std::string>());
@@ -220,14 +261,14 @@ void StorageManager::enforce_limit(const Stats& s) {
 
 // Ретенция событий = ретенция архива: событие без видео бесполезно,
 // а его thumbnail на диске — мусор. Удаляем события старше самого старого
-// живого сегмента (MIN по записям; если записей нет — NULL и ничего не удалится).
-void StorageManager::cleanup_old_events() {
+// живого сегмента. Если записей нет совсем, события удаляем, только когда архив убрали нарочно.
+void StorageManager::cleanup_old_events(bool archive_gone) {
     try {
-        const auto thumbs = db_.tx([](pqxx::work& w) {
-            const auto r = w.exec(
-                "DELETE FROM motion_events "
-                "WHERE COALESCE(ended_at, started_at) < (SELECT MIN(started_at) FROM recordings WHERE camera_id=1) "
-                "RETURNING thumbnail_path");
+        const auto thumbs = db_.tx([&](pqxx::work& w) {
+            const auto r = w.exec_params(
+                "DELETE FROM motion_events WHERE COALESCE(ended_at, started_at) < "
+                "COALESCE((SELECT MIN(started_at) FROM recordings WHERE camera_id=1), CASE WHEN $1 THEN now() END) "
+                "RETURNING thumbnail_path", archive_gone);
             std::vector<std::string> out;
             for (const auto& row : r)
                 if (!row["thumbnail_path"].is_null())
@@ -283,6 +324,8 @@ void StorageManager::cleanup_hls_sessions() {
 void StorageManager::adopt_orphan_files() {
     adopt_more_ = false;
     adopt_waiting_ = false;
+    adopted_until_ = 0;
+    double last_started = 0;
     try {
         std::unordered_set<std::string> known;
         const bool has_camera = db_.tx([&](pqxx::work& w) {
@@ -304,11 +347,13 @@ void StorageManager::adopt_orphan_files() {
         for (fs::recursive_directory_iterator it(recordings_path_, ec), end; !ec && it != end;
              it.increment(ec)) {
             std::error_code ec2;
-            if (!it->is_regular_file(ec2) || ec2 || it->path().extension() != ".mp4") continue;
+            // Ссылка могла бы вывести за пределы архива, и очистка удалила бы чужой файл
+            if (it->is_symlink(ec2) || !it->is_regular_file(ec2) || ec2) continue;
+            const auto rel = it->path().lexically_relative(recordings_path_).generic_string();
+            if (!storage::is_segment(rel) || known.count(rel)) continue;
             const auto changed = it->last_write_time(ec2);
             if (ec2 || (changed >= now - kOrphanAge && changed <= now + kOrphanAge)) continue;
-            const auto rel = fs::relative(it->path(), recordings_path_, ec2).generic_string();
-            if (!ec2 && !known.count(rel)) orphans.push_back(rel);
+            orphans.push_back(rel);
         }
         // в имени дата: старые возвращаются первыми, и если места мало, удалятся тоже они
         std::sort(orphans.begin(), orphans.end());
@@ -318,6 +363,9 @@ void StorageManager::adopt_orphan_files() {
             if (!running_) return;
             if (adopted + broken >= kAdoptPerCycle) {
                 adopt_more_ = true;
+                // Дальше по времени лежат видео, о которых база ещё не знает. Удалять то, что
+                // новее, рано: стёрли бы свежую запись при живой старой
+                adopted_until_ = std::max(last_started, 1.0);
                 break;
             }
 
@@ -328,14 +376,17 @@ void StorageManager::adopt_orphan_files() {
             const int rc = media::probe_file(path.generic_string(), info, true);
             if (rc == AVERROR_INVALIDDATA || rc == AVERROR_STREAM_NOT_FOUND || rc == AVERROR_EOF ||
                 (rc == 0 && info.duration <= 0)) {
-                fs::remove(path, ec);  // видео внутри нет
+                // видео внутри нет. Файл, который не удаляется, не считаем: полтысячи таких
+                // не дали бы дойти до остальных и навсегда остановили бы очистку
+                if (!fs::remove(path, ec)) continue;
                 spdlog::warn("archive: в файле нет видео, удаляем: {}", rel);
                 ++broken;
                 continue;
             }
             if (rc != 0) continue;  // ошибка чтения диска — не повод удалять
 
-            const double started = orphan_start(rel, static_cast<double>(st.st_mtime) - info.duration);
+            const double started = storage::segment_start(rel, static_cast<double>(st.st_mtime) - info.duration);
+            last_started = started;
             db_.tx([&](pqxx::work& w) {
                 w.exec_params(
                     "INSERT INTO recordings (camera_id, started_at, ended_at, duration, file_path, "

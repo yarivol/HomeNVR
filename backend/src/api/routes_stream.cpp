@@ -68,6 +68,21 @@ crow::response serve_file(const std::string& dir, const std::string& file) {
     return res;
 }
 
+// Архив открывают несколько человек сразу, а место проверяется до записи: считаем и те
+// копии, которые ещё только пишутся
+class PendingBytes {
+public:
+    explicit PendingBytes(long long bytes) : bytes_(bytes) { total_ += bytes_; }
+    ~PendingBytes() { total_ -= bytes_; }
+    PendingBytes(const PendingBytes&) = delete;
+    PendingBytes& operator=(const PendingBytes&) = delete;
+    long long total() const { return total_; }
+
+private:
+    static inline std::atomic<long long> total_{0};
+    const long long bytes_;
+};
+
 // Копии для просмотра могут лежать на одном диске с базой (архив на отдельном), и
 // заполнить его нельзя. Если тесно, убираем старые копии, их уже досмотрели
 bool make_room(const std::string& hls_path, long long need) {
@@ -117,7 +132,13 @@ void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& ex
         if (!auth::require_user(req, db)) return crow::response(401);
         if (token.find("..") != std::string::npos || token.find('/') != std::string::npos)
             return crow::response(400);
-        return serve_file((std::filesystem::path(hls_path) / token).generic_string(), file);
+        const auto dir = std::filesystem::path(hls_path) / token;
+        auto res = serve_file(dir.generic_string(), file);
+        // копию смотрят, значит, она свежая: иначе её убирали бы из-под зрителя, пока другой
+        // листает архив
+        std::error_code ec;
+        if (res.code == 200) std::filesystem::last_write_time(dir, std::filesystem::file_time_type::clock::now(), ec);
+        return res;
     });
 
     // GET /api/recordings?from=<мс>&to=<мс> — сегменты, пересекающие период.
@@ -141,7 +162,8 @@ void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& ex
                                                  "AND COALESCE(ended_at, now()) > to_timestamp($1) "
                                                  "ORDER BY recordings.started_at",
                                           range->first, range->second)
-                          : w.exec_params(cols + "started_at::date = $1::date ORDER BY recordings.started_at",
+                          : w.exec_params(cols + "started_at < $1::date + 1 AND COALESCE(ended_at, now()) > $1::date "
+                                                 "ORDER BY recordings.started_at",
                                           std::string(date));
                 std::vector<crow::json::wvalue> list;
                 for (const auto& row : r) {
@@ -214,7 +236,8 @@ void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& ex
                                            " браузер не играет, их можно только скачать");
             range.limit_bytes(kMaxSessionBytes);
 
-            if (!make_room(hls_path, range.bytes())) {
+            const PendingBytes pending(range.bytes());
+            if (!make_room(hls_path, pending.total())) {
                 spdlog::error("archive session: мало места в {}", hls_path);
                 return json_error(503, "На сервере кончилось место на диске, просмотр архива недоступен");
             }

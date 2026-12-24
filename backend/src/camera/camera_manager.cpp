@@ -105,7 +105,12 @@ void CameraManager::run() {
         }
 
         bool denied = false;
-        if (live || rtsp::probe(url, 10, &running_, nullptr, &denied)) {
+        int error = 0;
+        if (!live && sharing_) sharing_->knock();
+        const bool seen = live || rtsp::probe(url, 10, &running_, nullptr, &denied, nullptr, &error);
+        // иначе рекордер перестал бы и пробовать, а место у камеры ему так и не освободили бы
+        if (others_ms_ && no_places(error, others_ms_())) denied = false;
+        if (seen) {
             backoff = kReconnectBaseSec;
             rejected_ = false;
             set_state(CameraState::Connected);
@@ -113,6 +118,7 @@ void CameraManager::run() {
                 const std::string extra = current_url();
                 const int drops = sharing_->recorder_drops();
                 if (!extra.empty()) {
+                    sharing_->knock();
                     const bool ok = rtsp::probe(extra, 10, &running_);
                     if (ok) interruptible_sleep(3);  // камера могла пустить нас вместо рекордера
                     sharing_->recheck_done(ok && sharing_->recorder_drops() == drops);

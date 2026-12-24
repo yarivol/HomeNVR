@@ -62,7 +62,7 @@ export default function ArchivePage() {
   const [events, setEvents] = useState<MotionEvent[]>([]);
   const [loadError, setLoadError] = useState("");
   const [zoom, setZoom] = useState(24);
-  const [viewFrom, setViewFrom] = useState(0);
+  const [view, setViewFrom] = useState(0);
   const [session, setSession] = useState<Session | null>(null);
   const [position, setPosition] = useState<number | null>(null);
   const [preparing, setPreparing] = useState(false);
@@ -70,10 +70,12 @@ export default function ArchivePage() {
   const [rate, setRate] = useState(1);
   const [range, setRange] = useState<{ from: number | null; to: number | null }>({ from: null, to: null });
   const [exporting, setExporting] = useState(false);
+  const [files, setFiles] = useState<string[]>([]);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const requestRef = useRef(0); // номер последнего запроса просмотра: поздние ответы отбрасываем
   const busyRef = useRef<Promise<unknown> | null>(null); // видео, которое сервер сейчас готовит
-  const pendingRef = useRef<number | null>(null); // момент события, с которым открыли страницу
+  const pendingRef = useRef<number | null>(null); // с какого момента играть, когда загрузится день
+  const failedRef = useRef(false); // копия видео на сервере уже не откроется
 
   // /archive?at=<ISO> — переход от события. Параметр читаем один раз и убираем
   // из адреса, иначе он «перебивал» бы выбор другой даты
@@ -113,13 +115,15 @@ export default function ArchivePage() {
   );
 
   const play = useCallback(async (from: number, spans: Span[]) => {
+    if (!bounds) return;
     const span = spans.find((s) => s.to > from + 500);
     if (!span) {
       setMessage("Дальше записи нет");
       return;
     }
     const start = Math.max(from, span.from);
-    const end = Math.min(start + CHUNK, Date.now());
+    // по полуночи обрезаем: дальше уже другой день, со своей датой и событиями
+    const end = Math.min(start + CHUNK, Date.now(), bounds.to);
     const request = ++requestRef.current;
     setMessage("");
     setPreparing(true);
@@ -137,13 +141,16 @@ export default function ArchivePage() {
       });
       busyRef.current = job;
       const res = await job.finally(() => (busyRef.current = null));
-      if (request === requestRef.current) setSession({ ...res, start, end: res.next ?? end });
+      if (request === requestRef.current) {
+        failedRef.current = false;
+        setSession({ ...res, start, end: res.next ?? end });
+      }
     } catch (err) {
       if (request === requestRef.current) setMessage(err instanceof Error ? err.message : "Ошибка");
     } finally {
       if (request === requestRef.current) setPreparing(false);
     }
-  }, []);
+  }, [bounds]);
 
   useEffect(() => {
     if (!user || !bounds) return;
@@ -157,6 +164,7 @@ export default function ArchivePage() {
     setMessage("");
     setLoadError("");
     setRange({ from: null, to: null });
+    setFiles([]);
     const target = pendingRef.current;
     setViewFrom(target ? Math.floor(target / HOUR) * HOUR : bounds.from);
 
@@ -190,9 +198,10 @@ export default function ArchivePage() {
 
   if (loading || !user || !bounds) return <PageSkeleton offline={offline} />;
 
-  const viewTo = zoom === 24 ? bounds.to : viewFrom + zoom * HOUR;
   const clampView = (from: number, hours: number) =>
     hours === 24 ? bounds.from : Math.min(Math.max(from, bounds.from), bounds.to - hours * HOUR);
+  const viewFrom = clampView(view, zoom);
+  const viewTo = zoom === 24 ? bounds.to : viewFrom + zoom * HOUR;
 
   function changeZoom(hours: number) {
     const now = Date.now();
@@ -215,15 +224,26 @@ export default function ArchivePage() {
     if (part) follow(part.at + (sec - part.offset) * 1000);
   }
 
+  // Момент из другого дня: открываем тот день и играем с этого места
+  function openOtherDay(ms: number) {
+    pendingRef.current = ms;
+    setDay(localDay(new Date(ms)));
+  }
+
   function seek(ms: number) {
     if (ms > Date.now()) {
       setMessage("Это время ещё не наступило");
       return;
     }
+    if (ms < bounds!.from || ms >= bounds!.to) return openOtherDay(ms);
     // внутри загруженного куска перематываем сразу, без нового запроса
     const part = session?.parts.find((p) => ms >= p.at && ms < p.at + p.duration * 1000);
-    if (part && videoRef.current && !preparing) {
-      videoRef.current.currentTime = part.offset + (ms - part.at) / 1000;
+    if (part && videoRef.current && !preparing && !failedRef.current) {
+      requestRef.current++; // продолжение, которое ждёт свежего списка записей, уже не нужно
+      const video = videoRef.current;
+      const ended = video.ended;
+      video.currentTime = part.offset + (ms - part.at) / 1000;
+      if (ended) video.play().catch(() => {}); // доигранное видео само с места не тронется
       setPosition(ms);
       setMessage("");
       return;
@@ -233,14 +253,20 @@ export default function ArchivePage() {
 
   // кусок доигран: пока смотрели, запись шла дальше, поэтому список берём свежий
   async function playNext(from: number) {
+    if (from > bounds!.to - 1000) return openOtherDay(bounds!.to);
+    const request = requestRef.current;
     const fresh = await load().catch(() => null);
+    // пока ждали ответа, выбрали другое время или день
+    if (request !== requestRef.current) return;
     if (!fresh) return play(from, recorded);
     setRecordings(fresh.recordings);
     setEvents(fresh.events);
     const spans = toSpans(fresh.recordings);
-    // догнали эфир: иначе плеер крутил бы кусочки по паре секунд
+    // догнали эфир: иначе плеер крутил бы кусочки по паре секунд. У законченной записи
+    // последние секунды доигрываем
     const last = spans[spans.length - 1];
-    if (last && from >= last.from && last.to - from < LIVE_EDGE) {
+    const recording = fresh.recordings.some((r) => !r.ended_at);
+    if (recording && last && from >= last.from && last.to - from < LIVE_EDGE) {
       setMessage("Запись досмотрена до текущего момента");
       return;
     }
@@ -248,14 +274,21 @@ export default function ArchivePage() {
   }
 
   function jumpEvent(dir: 1 | -1) {
-    const now = position ?? (dir > 0 ? bounds!.from : bounds!.to);
-    // запас учитываем, иначе «следующее» вечно возвращало бы к тому же событию
-    const starts = eventSpans.map((e) => e.from - EVENT_LEAD);
-    const next = dir > 0 ? starts.find((t) => t > now + 1000) : starts.reverse().find((t) => t < now - 3000);
-    if (next === undefined) {
+    // Событие, которое сейчас на экране или было последним: просмотр начинаем с запасом, и
+    // без его учёта «следующее» вечно возвращало бы к тому же самому
+    let current = -1;
+    eventSpans.forEach((e, i) => {
+      if (position !== null && e.from - EVENT_LEAD <= position + 1000) current = i;
+    });
+    const over = current >= 0 && position! > eventSpans[current].to + EVENT_LEAD;
+    const index =
+      dir > 0 ? current + 1 : position === null ? eventSpans.length - 1 : over ? current : current - 1;
+    const event = eventSpans[index];
+    if (!event) {
       setMessage(dir > 0 ? "Дальше событий нет" : "Раньше событий нет");
       return;
     }
+    const next = Math.max(event.from - EVENT_LEAD, bounds!.from);
     if (zoom < 24 && (next < viewFrom || next > viewTo))
       setViewFrom(clampView(Math.floor(next / HOUR) * HOUR, zoom));
     seek(next);
@@ -265,8 +298,9 @@ export default function ArchivePage() {
     if (range.from === null || range.to === null) return;
     setExporting(true);
     setMessage("");
+    setFiles([]);
     try {
-      await downloadRange(range.from, range.to);
+      await downloadRange(range.from, range.to, (url) => setFiles((f) => [...f, url]));
     } catch (err) {
       setMessage(err instanceof Error ? err.message : "Ошибка");
     } finally {
@@ -293,7 +327,13 @@ export default function ArchivePage() {
           startAt={Math.max(0, (session.start - session.parts[0].at) / 1000)}
           videoRef={videoRef}
           onTime={onTime}
-          onEnded={() => playNext(session.end)}
+          // пока готовится место, которое выбрали только что, прежнее видео ничего не решает
+          onEnded={() => !preparing && playNext(session.end)}
+          onFail={() => (failedRef.current = true)}
+          onLost={() => {
+            failedRef.current = true;
+            if (!preparing) play(position ?? session.start, recorded);
+          }}
         />
       ) : (
         <div className="flex aspect-video items-center justify-center rounded-2xl bg-neutral-200 p-6 text-center text-neutral-500">
@@ -328,7 +368,7 @@ export default function ArchivePage() {
         <div className="skeleton h-[84px] rounded-xl" aria-busy="true" aria-label="Загрузка" />
       ) : (
         <Timeline
-          from={zoom === 24 ? bounds.from : viewFrom}
+          from={viewFrom}
           to={viewTo}
           recorded={recorded}
           events={eventSpans}
@@ -407,6 +447,15 @@ export default function ArchivePage() {
           >
             {exporting ? "Готовим файл…" : "Скачать MP4"}
           </button>
+          {files.length > 1 && (
+            // второй файл подряд браузер мог и не сохранить
+            <p className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-neutral-600">
+              Камера меняла формат видео, поэтому файлов несколько:
+              {files.map((url, i) => (
+                <a key={url} href={url} download className="underline underline-offset-2">Часть {i + 1}</a>
+              ))}
+            </p>
+          )}
         </section>
       )}
     </main>

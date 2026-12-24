@@ -45,6 +45,20 @@ decodes() { [ -z "$(back ffmpeg -v error -i "$1" -f null - 2>&1 | grep -v 'monot
 # сколько кадров слиплось: шаг меньше четверти нормального (12-15 к/с)
 stuck() { back ffprobe -v error -select_streams v -show_entries packet=dts_time -of csv=p=0 "$1" |
   tr -d , | awk 'NR > 1 && $1 - p < 0.016 { n++ } { p = $1 } END { print n + 0 }'; }
+# эфир не просто отвечает, а идёт: за 12 секунд появился новый кусок
+last_chunk() { api $BASE/stream/live/index.m3u8 | grep -v '^#' | tail -1; }
+live_moves() { local a; a=$(last_chunk); sleep 12; [ -n "$a" ] && [ "$(last_chunk)" != "$a" ]; }
+# насколько начало события расходится с тем, когда в самой записи что-то сдвинулось, с.
+# Смотрим два последних: движение могло начаться раньше детектора или на стыке файлов
+event_shift() {
+  local file at
+  sql "SELECT r.file_path, extract(epoch FROM e.started_at - r.started_at) FROM motion_events e JOIN recordings r
+       ON r.started_at <= e.started_at AND coalesce(r.ended_at, now()) > e.started_at ORDER BY e.id DESC LIMIT 2" |
+    while IFS='|' read -r file at; do
+      docker exec homenvr-backend ffmpeg -hide_banner -nostdin -i "/data/recordings/$file" -an -vf freezedetect=n=0.001:d=0.5 \
+        -f null - 2>&1 </dev/null | sed -n 's/.*freeze_end: \([0-9.]*\).*/\1/p' | awk -v at="$at" '{ print (at > $1 ? at - $1 : $1 - at) }'
+    done | sort -g | head -1
+}
 next_of() { sed -n 's/.*"next":\([0-9]*\).*/\1/p'; }
 finish() {
   if [ $failed -gt 0 ]; then
@@ -208,8 +222,9 @@ check "и файлы за это время есть" sql_ge "SELECT count(*) FR
 check "обычная камера снова пишется" until_ok 60 status_is recording running
 
 echo "=== камера пускает мало подключений"
-for limit in 2 one 1; do
+for limit in all 2 one 1; do
   PORT=856$limit WHAT="подключений $limit"
+  [ $limit = all ] && PORT=8554 WHAT="подключений сколько угодно"
   [ $limit = one ] && PORT=8571 WHAT="новое подключение выбивает прежнее"
   EVENTS=$(sql "SELECT count(*) FROM motion_events")
   T0=$(date -u +%FT%TZ)
@@ -217,27 +232,37 @@ for limit in 2 one 1; do
   sleep 5
   check "$WHAT: запись идёт" until_ok 120 sql_ge "SELECT count(*) FROM recordings WHERE started_at > '$T0' AND started_at < now() - interval '20 s' AND ended_at IS NULL" 1
   check "$WHAT: эфир идёт" until_ok 60 code_is /stream/live/index.m3u8 200
-  check "$WHAT: движение ищется" until_ok 120 sql_ge "SELECT count(*) FROM motion_events WHERE recording_id IS NOT NULL AND thumbnail_path IS NOT NULL" $((EVENTS + 1))
+  check "$WHAT: движение ищется" until_ok 180 sql_ge "SELECT count(*) FROM motion_events WHERE recording_id IS NOT NULL AND thumbnail_path IS NOT NULL" $((EVENTS + 2))
+  SHIFT=$(event_shift)
+  check "$WHAT: время события верное (расходится на ${SHIFT:-?} с)" awk "BEGIN { exit !(${SHIFT:-99} < 1.5) }"
   check "$WHAT: всё идёт одновременно" bash -c "for i in \$(seq 10); do sleep 2; curl -sf -b $JAR -o /dev/null $BASE/stream/live/index.m3u8 && curl -s -b $JAR $BASE/api/system/status | grep -q '\"recording\":\"running\"' || exit 1; done"
+  check "$WHAT: эфир не стоит на месте" live_moves
+  T1=$(date -u +%FT%TZ)
   check "$WHAT: проверка камеры не пугает" grep -q '"rtsp":{[^}]*"ok":true' <(api -X POST $BASE/api/camera/test -d '{}')
+  sleep 8
+  check "$WHAT: и не рвёт запись" sql_is "SELECT count(*) FROM (SELECT started_at, started_at - lag(ended_at) OVER (ORDER BY id) AS gap FROM recordings) x WHERE started_at > '$T1' AND gap > interval '1 s'" 0
+  check "$WHAT: после неё запись идёт" status_is recording running
 done
 check "неверный новый пароль такая проверка не хвалит" grep -q '"rtsp":{[^}]*"ok":false' <(api -X POST $BASE/api/camera/test -d '{"password":"не тот"}')
 # место у камеры одно, и занять его первой должна запись
 T0=$(date -u +%FT%TZ)
 for kind in backend test-camera; do
   docker restart -t 30 homenvr-$kind >/dev/null
-  sleep 5
-  until_ok 60 status_is recording running
+  T1=$(date -u +%FT%TZ)
+  check "перезапуск $kind: запись вернулась" until_ok 60 sql_ge "SELECT count(*) FROM recordings WHERE started_at > '$T1'" 1
   sleep 15
 done
 GAP=$(sql "SELECT coalesce(max(extract(epoch FROM gap)), 0)::int FROM (SELECT lead(started_at) OVER (ORDER BY started_at) - ended_at AS gap, ended_at FROM recordings) x WHERE ended_at > '$T0'")
 check "после перезапусков запись подключается первой (пропало $GAP с)" test "$GAP" -le 8
 # движение, найденное в эфире, видно позже: начало события всё равно должно попасть в запись
 api -X PATCH $BASE/api/admin/settings -d '{"recording_mode":"motion","pre_buffer_sec":1,"motion_cooldown_sec":2}' >/dev/null
-sleep 40
-FRESH="motion_events e WHERE e.ended_at IS NOT NULL AND e.started_at > '$(date -u +%FT%TZ)'"
-check "по движению на одном подключении: события есть" until_ok 180 sql_ge "SELECT count(*) FROM $FRESH" 3
-check "по движению на одном подключении: они в записи с начала" sql_is "SELECT count(*) FROM $FRESH AND NOT EXISTS (SELECT 1 FROM recordings r WHERE r.started_at <= e.started_at AND coalesce(r.ended_at, now()) > e.started_at)" 0
+for limit in 1 2; do
+  api -X PATCH $BASE/api/camera -d "{\"rtsp_url\":\"rtsp://fussy:856$limit/main\",\"rtsp_sub_url\":\"\"}" >/dev/null
+  sleep 60
+  FRESH="motion_events e WHERE e.ended_at IS NOT NULL AND e.started_at > '$(date -u +%FT%TZ)'"
+  check "по движению, подключений $limit: события есть" until_ok 180 sql_ge "SELECT count(*) FROM $FRESH" 3
+  check "по движению, подключений $limit: они в записи с начала" sql_is "SELECT count(*) FROM $FRESH AND NOT EXISTS (SELECT 1 FROM recordings r WHERE r.started_at <= e.started_at AND coalesce(r.ended_at, now()) > e.started_at)" 0
+done
 api -X PATCH $BASE/api/admin/settings -d '{"recording_mode":"continuous","pre_buffer_sec":10,"motion_cooldown_sec":5}' >/dev/null
 api -X POST $BASE/api/camera/autodetect -d '{}' >/dev/null
 check "обычная камера снова пишется" until_ok 60 status_is recording running
@@ -264,6 +289,22 @@ check "проверка камеры с новым паролем работае
 check "пароль и поиск потоков всё возвращают" grep -q '"ok":true' <(api -X POST $BASE/api/camera/autodetect -d "{$CAM}")
 check "запись снова идёт" until_ok 60 status_is recording running
 check "предупреждение о ключе снято" body_has /api/camera '"key_changed":false'
+
+echo "=== у камеры сменился IP"
+api -X PATCH $BASE/api/camera -d '{"ip":"fussy","rtsp_url":"rtsp://fussy:8554/main","rtsp_sub_url":""}' >/dev/null
+check "камера на прежнем адресе" until_ok 60 status_is recording running
+# по ONVIF потоки там находятся, но сохранится прежний путь, а его по этому адресу нет
+check "проверка не хвалит адрес, который не заработает" grep -q '"rtsp":{[^}]*"ok":false' <(api -X POST $BASE/api/camera/test -d '{"ip":"onvif"}')
+check "а рабочий хвалит" grep -q '"rtsp":{[^}]*"ok":true' <(api -X POST $BASE/api/camera/test -d '{"ip":"camera"}')
+api -X PATCH $BASE/api/camera -d '{"ip":"camera"}' >/dev/null
+docker stop -t 2 homenvr-test-fussy >/dev/null
+T1=$(date -u +%FT%TZ)
+check "поток ищется на новом адресе, а не на старом" until_ok 60 sql_ge "SELECT count(*) FROM recordings WHERE started_at > '$T1'" 1
+docker start homenvr-test-fussy >/dev/null
+api -X POST $BASE/api/camera/autodetect -d "{$CAM}" >/dev/null
+sleep 5 # запись и камера ещё переподключаются
+check "автопоиск всё возвращает" until_ok 60 status_is recording running
+check "камера снова на связи" until_ok 60 status_is camera connected
 
 echo "=== рестарт PostgreSQL"
 RESTARTS=$(docker inspect -f '{{.State.StartedAt}}' homenvr-backend)
@@ -300,6 +341,7 @@ check "оборванный файл читается" back ffmpeg -v error -xer
 check "живое видео вернулось" until_ok 60 code_is /stream/live/index.m3u8 200
 
 echo "=== бэкап и восстановление"
+check "сбой или Ctrl+C посреди восстановления ничего не ломает" python3 tests/e2e/restore_breaks.py
 check "backup.sh" ./scripts/backup.sh
 BACKUP=$(docker run --rm -v "$PWD/data/backups:/b" alpine sh -c 'ls -t /b | head -1')
 BEFORE=$(sql "SELECT count(*) FROM recordings")
@@ -313,6 +355,14 @@ back touch -d '-20 min' "/data/recordings/$FRESH"
 tar -czf data/bad.tar.gz README.md
 check "чужой файл вместо бэкапа отклонён" bash -c "! (echo yes | ./scripts/restore.sh data/bad.tar.gz)"
 check "и система при этом работает" code_is /health 200
+# бэкап с другой базой: восстановиться он не сможет, но и сломать ничего не должен
+rm -rf data/other && mkdir -p data/other && tar -xzf data/backups/$BACKUP -C data/other
+sed -i 's/^POSTGRES_DB=.*/POSTGRES_DB=other/' data/other/env
+tar -czf data/other.tar.gz -C data/other . && rm -rf data/other
+cp .env data/env.before
+check "неудачное восстановление об этом говорит" bash -c "! (echo yes | ./scripts/restore.sh data/other.tar.gz)"
+check "прежние настройки на месте" cmp .env data/env.before
+check "система после него работает" until_ok 90 code_is /api/auth/me 200
 AGED=$(back find /data/recordings -name '*.mp4' -mmin +10 | wc -l)
 check "restore.sh" bash -c "echo yes | ./scripts/restore.sh data/backups/$BACKUP"
 check "система поднялась после восстановления" until_ok 90 code_is /health 200
@@ -384,6 +434,12 @@ check "место кончилось и там" until_ok 60 bash -c "docker logs
 check "новое видео пишется" until_ok 60 sql_ge "SELECT count(*) FROM recordings WHERE started_at >= '$STARTED'" 1
 sleep 5
 check "записи прежнего архива целы" sql_ge "SELECT count(*) FROM recordings WHERE started_at < '$STARTED'" "$ARCHIVED"
+# после первого запуска на диске уже есть новые видео, но прежних по-прежнему нет
+until_ok 90 sql_ge "SELECT count(*) FROM recordings WHERE started_at >= '$STARTED' AND ended_at IS NOT NULL" 1
+docker restart -t 30 homenvr-backend >/dev/null
+check "и после ещё одного перезапуска предупреждает" until_ok 60 body_has /api/storage '"archive_missing":true'
+sleep 5
+check "и архив не трогает" sql_ge "SELECT count(*) FROM recordings WHERE started_at < '$STARTED'" "$ARCHIVED"
 sql "UPDATE system_settings SET value='0.9' WHERE key='max_storage_usage'; DELETE FROM recordings WHERE file_size = 1" >/dev/null
 docker stop -t 30 homenvr-backend >/dev/null
 on_disk 'mkdir -p /d/recordings/camera && cp -a /d/away/. /d/recordings/camera/ && rm -rf /d/away'
@@ -422,7 +478,7 @@ check "места нет совсем: просмотр отказан, база
 # иначе она доела бы диск до нуля, и база бы больше не поднялась
 check "запись остановлена, и об этом сказано" until_ok 20 body_has /api/storage '"disk_full":true'
 sleep 15
-check "а эфир на единственном подключении при этом идёт" code_is /stream/live/index.m3u8 200
+check "а эфир на единственном подключении при этом идёт" live_moves
 check "для базы держится запас" back test -s /data/thumbnails/.reserve
 check "запас не раздаётся как картинка" code_is /api/thumbnails/.reserve 404
 on_disk 'fallocate -l $(($(df -k /d | awk "END { print \$4 }") - 20480))K /d/fill3'
@@ -450,6 +506,9 @@ on_disk 'find /d/recordings -name "*.mp4" -type f -exec touch -d "$(date -d @$((
 # часы сервера когда-то спешили на сутки, и один файл остался с датой из будущего
 FILES=$(on_disk 'cd /d/recordings; f=$(find . -name "*.mp4" -type f | head -1)
   touch -d "$(date -d @$(($(date +%s) + 86400)) +"%F %T")" "$f"; find . -name "*.mp4" -type f | wc -l')
+# рядом с архивом лежат чужие видео: одно настоящее, другое программа прочитать не может
+on_disk 'cp "$(find /d/recordings -name "*.mp4" -type f | head -1)" /d/recordings/film.mp4; echo x > /d/recordings/camera/old.mp4
+  touch -d "$(date -d @$(($(date +%s) - 1200)) +"%F %T")" /d/recordings/film.mp4 /d/recordings/camera/old.mp4'
 sql "DELETE FROM recordings; UPDATE system_settings SET value='0.01' WHERE key='max_storage_usage'" >/dev/null
 STARTED=$(date -u +%FT%TZ)
 docker start homenvr-backend >/dev/null
@@ -457,6 +516,29 @@ docker start homenvr-backend >/dev/null
 check "сначала файлы возвращены в базу, потом очистка" until_ok 90 bash -c "docker logs --since $STARTED homenvr-backend 2>&1 | grep -E 'возвращено файлов|storage limit reached' | head -1 | grep -q возвращено"
 check "вернулись все файлы, и с датой из будущего тоже: $FILES" bash -c "docker logs --since $STARTED homenvr-backend 2>&1 | grep 'возвращено файлов' | grep -q ': $FILES$'"
 sql "UPDATE system_settings SET value='0.9' WHERE key='max_storage_usage'" >/dev/null
+check "чужие видео рядом с архивом целы" back test -s /data/recordings/film.mp4 -a -s /data/recordings/camera/old.mp4
+check "и в архив не попали" sql_is "SELECT count(*) FROM recordings WHERE file_path IN ('film.mp4', 'camera/old.mp4')" 0
+
+echo "=== прежнего диска больше не будет"
+until_ok 150 sql_ge "SELECT count(*) FROM recordings WHERE ended_at IS NOT NULL" 1
+docker stop -t 30 homenvr-backend >/dev/null
+on_disk 'mv /d/recordings/camera /d/away'
+STARTED=$(date -u +%FT%TZ)
+docker start homenvr-backend >/dev/null
+check "интерфейс предупреждает" until_ok 60 body_has /api/storage '"archive_missing":true'
+on_disk 'mkdir -p /d/recordings/camera && cp -a /d/away/. /d/recordings/camera/'
+check "диск вернули, пока страница была открыта: забыть архив не даёт" test "$(code -X POST $BASE/api/storage/forget)" = 409
+check "записи о нём целы" sql_ge "SELECT count(*) FROM recordings WHERE ended_at < '$STARTED'" 1
+check "и предупреждения больше нет" body_has /api/storage '"archive_missing":false'
+docker stop -t 30 homenvr-backend >/dev/null
+on_disk 'rm -rf /d/recordings/camera /d/away'
+STARTED=$(date -u +%FT%TZ)
+docker start homenvr-backend >/dev/null
+check "диска снова нет" until_ok 60 body_has /api/storage '"archive_missing":true'
+check "архив забыт" test "$(code -X POST $BASE/api/storage/forget)" = 200
+check "его записей больше нет" sql_is "SELECT count(*) FROM recordings WHERE ended_at < '$STARTED'" 0
+check "и событий тоже" sql_is "SELECT count(*) FROM motion_events WHERE ended_at < '$STARTED'" 0
+check "запись идёт дальше" until_ok 60 status_is recording running
 
 echo "=== обновление: новый nginx.conf"
 cp nginx/nginx.conf nginx/new && echo "# новая версия" >> nginx/new && mv nginx/new nginx/nginx.conf # git тоже подменяет файл целиком

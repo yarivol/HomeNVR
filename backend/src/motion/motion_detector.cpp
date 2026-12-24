@@ -269,6 +269,7 @@ bool MotionDetector::detection_session(Source source, const std::string& url) {
     } else {
         av_dict_set(&opts, "rtsp_transport", "tcp", 0);
         av_dict_set(&opts, "timeout", "10000000", 0);
+        if (sharing_) sharing_->knock();
     }
     in->interrupt_callback = {&avx::Interrupt::check, &irq};
 
@@ -277,7 +278,9 @@ bool MotionDetector::detection_session(Source source, const std::string& url) {
     if (rc < 0) miss_ = miss_of(rc);
     // пока открывали, кончился ещё один кусок: от какого из них считать время, неизвестно
     else if (from_live && fs::last_write_time(url, ec) != playlist) rc = AVERROR(EAGAIN);
-    if (rc < 0 || avformat_find_stream_info(in, nullptr) < 0) {
+    // Формат из отвода известен сразу. Разбор «на всякий случай» копил бы до пяти секунд видео,
+    // и движение в них досталось бы детектору одним мигом
+    if (rc < 0 || (source != Source::Recorder && avformat_find_stream_info(in, nullptr) < 0)) {
         // эфира может не быть несколько секунд: он перезапускается
         if (running_ && !reload_requested_ && source == Source::Camera) spdlog::warn("motion: cannot open stream");
         av_dict_free(&opts);

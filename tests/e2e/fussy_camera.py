@@ -2,7 +2,8 @@
 
 Порт 8554: выключатель микрофона. Дорожка звука объявлена всегда, но пока есть
 файл /tmp/mute, сам звук не идёт. Так ведут себя камеры с выключенным микрофоном.
-Порты 8561 и 8562: камера пускает одно и два подключения, остальным отказывает.
+Порты 8561 и 8562: камера пускает одно и два подключения, остальным отказывает. Первая при
+этом отвечает 403, хотя пароль верный: бывают и такие.
 Порт 8571: подключение одно, но новое не отвергается, а выбивает прежнее.
 """
 import os
@@ -56,10 +57,10 @@ def to_client(camera, client, mutable):
         close(client, camera)
 
 
-def serve(client, free, mutable):
+def serve(client, free, mutable, refusal=b"453 Not Enough Bandwidth"):
     if free and not free.acquire(blocking=False):
         cseq = re.search(rb"(?i)cseq: *(\d+)", client.recv(4096))
-        client.sendall(b"RTSP/1.0 453 Not Enough Bandwidth\r\nCSeq: %s\r\n\r\n" % (cseq[1] if cseq else b"1"))
+        client.sendall(b"RTSP/1.0 %s\r\nCSeq: %s\r\n\r\n" % (refusal, cseq[1] if cseq else b"1"))
         client.close()
         return
     try:
@@ -86,14 +87,14 @@ def listen_last(port):
         threading.Thread(target=serve, args=(client, None, False), daemon=True).start()
 
 
-def listen(port, free=None, mutable=False):
+def listen(port, *args):
     server = socket.create_server(("", port))
     while True:
-        threading.Thread(target=serve, args=(server.accept()[0], free, mutable), daemon=True).start()
+        threading.Thread(target=serve, args=(server.accept()[0], *args), daemon=True).start()
 
 
 open("/tmp/mute", "w").close()
-threading.Thread(target=listen, args=(8561, threading.Semaphore(1))).start()
-threading.Thread(target=listen, args=(8562, threading.Semaphore(2))).start()
+threading.Thread(target=listen, args=(8561, threading.Semaphore(1), False, b"403 Forbidden")).start()
+threading.Thread(target=listen, args=(8562, threading.Semaphore(2), False)).start()
 threading.Thread(target=listen_last, args=(8571,)).start()
-listen(8554, mutable=True)
+listen(8554, None, True)

@@ -230,6 +230,7 @@ double LiveStream::run_ffmpeg(const std::string& url, rtsp::Audio audio, bool he
 
 bool LiveStream::pick_source(std::string& url, std::string& codec, rtsp::Audio& audio) {
     int error = 0;
+    if (sharing_) sharing_->knock();
     bool seen = rtsp::probe(url, 10, &running_, &codec, nullptr, &audio, &error);
     if (seen) sub_fails_ = 0;
     else if (camera_alive_ && camera_alive_()) ++sub_fails_;
@@ -304,6 +305,7 @@ void LiveStream::run() {
         if (!with_audio) audio = rtsp::Audio::None;
         if (audio_lost_ && audio == rtsp::Audio::Playing) audio = rtsp::Audio::Silent;  // звук мигает
         const bool was_lost = audio_lost_;
+        if (!shared && sharing_) sharing_->knock();
         const double alive_sec = run_ffmpeg(url, audio, codec == "hevc");
         clean_output();
         if (!running_ || reload_requested_) continue;

@@ -5,11 +5,13 @@ on:
     branches: [main]
     paths:
       - "frontend/**"
+      - "tests/ui/**"
       - ".github/workflows/frontend-ci.yml"
   pull_request:
     branches: [main]
     paths:
       - "frontend/**"
+      - "tests/ui/**"
       - ".github/workflows/frontend-ci.yml"
 
 jobs:
@@ -37,3 +39,17 @@ jobs:
         working-directory: frontend
         run: npm run build
         # exit code != 0 -> шаг и весь пайплайн падают автоматически
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # страницы в настоящем Chrome (на runner он уже стоит) с подставным сервером
+      - name: UI test
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends ffmpeg
+          pip install -q playwright
+          (cd frontend && exec npx next start -p 3977) > next.log 2>&1 &
+          timeout 60 sh -c 'until curl -sfo /dev/null http://127.0.0.1:3977/login; do sleep 1; done' || { cat next.log; exit 1; }
+          python tests/ui/run.py http://127.0.0.1:3977

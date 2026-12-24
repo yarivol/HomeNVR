@@ -9,7 +9,7 @@ import type { CameraInfo } from "@/lib/types";
 import { useAuth } from "@/lib/useAuth";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 type Tab = "camera" | "video" | "recording" | "motion" | "storage" | "users" | "system" | "logs";
 
@@ -76,15 +76,22 @@ function Loading({ error, rows }: { error?: string; rows?: number }) {
   );
 }
 
-// Сохранение части настроек с сообщением о результате
-function useSave() {
+// Сохранение части настроек с сообщением о результате. Отправляем только изменённое: страница
+// могла быть открыта давно, и остальное с тех пор поменяли с другого устройства
+function useSave(loaded: Settings) {
+  const saved = useRef(loaded);
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
   async function save(values: Settings) {
     setBusy(true);
     setMsg("");
     try {
-      await apiJson("/api/admin/settings", { method: "PATCH", body: JSON.stringify(values) });
+      const changed = Object.fromEntries(
+        Object.entries(values).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(saved.current[k]))
+      );
+      if (Object.keys(changed).length > 0)
+        await apiJson("/api/admin/settings", { method: "PATCH", body: JSON.stringify(changed) });
+      saved.current = { ...saved.current, ...changed };
       setMsg("Сохранено");
     } catch (e) {
       setMsg(errText(e));
@@ -187,11 +194,13 @@ function CameraTab() {
     onChange: (e: React.ChangeEvent<HTMLInputElement>) => setForm((f) => ({ ...f, [k]: e.target.value })),
   });
   // секреты и адреса потоков сервер не отдаёт; пустое поле значит «не менять»
+  const rtspUrl = form.rtsp_url.trim();
+  const rtspSubUrl = form.rtsp_sub_url.trim();
   const payload = () => ({
     name: form.name, ip: form.ip.trim(), onvif_port: onvifPort(form.onvif_port), username: form.username,
     ...(form.password ? { password: form.password } : {}),
-    ...(form.rtsp_url ? { rtsp_url: form.rtsp_url.trim() } : {}),
-    ...(form.rtsp_sub_url ? { rtsp_sub_url: form.rtsp_sub_url.trim() } : {}),
+    ...(rtspUrl ? { rtsp_url: rtspUrl } : {}),
+    ...(rtspSubUrl ? { rtsp_sub_url: rtspSubUrl } : {}),
   });
 
   async function run(progress: string, action: () => Promise<string>) {
@@ -208,6 +217,12 @@ function CameraTab() {
   const patch = (body: object, done: string) => async () => {
     await apiJson("/api/camera", { method: "PATCH", body: JSON.stringify(body) });
     await load();
+    return done;
+  };
+  // Отдельная кнопка, а не вся форма: то, что в неё уже вписали, не теряем
+  const patchOne = (body: object, done: string) => async () => {
+    await apiJson("/api/camera", { method: "PATCH", body: JSON.stringify(body) });
+    setInfo(await apiJson<CameraInfo>("/api/camera"));
     return done;
   };
   const test = async () =>
@@ -240,7 +255,7 @@ function CameraTab() {
       )}
       {info.configured && (
         <Toggle label="Камера включена" checked={info.enabled !== false}
-          onChange={(v) => run("", patch({ enabled: v }, v ? "Камера включена" : "Камера выключена, запись остановлена"))} />
+          onChange={(v) => run("", patchOne({ enabled: v }, v ? "Камера включена" : "Камера выключена, запись остановлена"))} />
       )}
       <Field label="Название"><input {...field("name")} /></Field>
       {/* не decimal: на русском iPhone в той раскладке запятая вместо точки */}
@@ -267,7 +282,7 @@ function CameraTab() {
       </Field>
       {sub && (
         <button className="self-start text-sm text-red-600 disabled:opacity-40" disabled={busy}
-          onClick={() => run("", patch({ rtsp_sub_url: "" }, "Второй поток удалён"))}>
+          onClick={() => run("", patchOne({ rtsp_sub_url: "" }, "Второй поток удалён"))}>
           Удалить второй поток
         </button>
       )}
@@ -277,7 +292,7 @@ function CameraTab() {
         <button className={btn} disabled={busy} onClick={() => run("Сохраняем…", patch(payload(), "Сохранено"))}>
           Сохранить
         </button>
-        <button className={btnLight} disabled={busy || !(form.ip.trim() || form.rtsp_url || main)}
+        <button className={btnLight} disabled={busy || !(form.ip.trim() || rtspUrl || main)}
           onClick={() => run("Проверяем…", test)}>
           Проверить
         </button>
@@ -319,6 +334,10 @@ function VideoTab() {
   }, []));
 
   async function save() {
+    if ((!fps && info?.config?.fps) || (!bitrate && info?.config?.bitrate_kbps)) {
+      setMsg("Укажите FPS и битрейт больше нуля");
+      return;
+    }
     setBusy(true);
     setMsg("");
     try {
@@ -410,7 +429,7 @@ function RecordingForm({ s }: { s: Settings }) {
   const [mode, setMode] = useState(String(s.recording_mode ?? "continuous"));
   const [segSec, setSegSec] = useState(Number(s.segment_duration_sec ?? 300));
   const [preBuf, setPreBuf] = useState(Number(s.pre_buffer_sec ?? 10));
-  const { msg, busy, save } = useSave();
+  const { msg, busy, save } = useSave(s);
 
   return (
     <div className={card}>
@@ -459,7 +478,7 @@ function MotionForm({ s }: { s: Settings }) {
     detect: (s.motion_zones_detect as Zones["detect"]) ?? [],
     ignore: (s.motion_zones_ignore as Zones["ignore"]) ?? [],
   });
-  const { msg, busy, save } = useSave();
+  const { msg, busy, save } = useSave(s);
 
   return (
     <div className={card}>
@@ -519,10 +538,23 @@ function StorageTab() {
 }
 
 function StorageForm({ s, stats }: { s: Settings; stats: StorageStats }) {
+  const [missing, setMissing] = useState(stats.archive_missing);
+  const [forgetMsg, setForgetMsg] = useState("");
   const [maxUsage, setMaxUsage] = useState(Math.round(Number(s.max_storage_usage ?? 0.9) * 100));
   const [minFree, setMinFree] = useState(Math.round(Number(s.min_free_space ?? 0.1) * 100));
   const [overwrite, setOverwrite] = useState(s.overwrite_enabled !== false);
-  const { msg, busy, save } = useSave();
+  const { msg, busy, save } = useSave(s);
+
+  async function forget() {
+    if (!confirm("Убрать из списка видео и события, которые остались на прежнем диске?")) return;
+    try {
+      await apiJson("/api/storage/forget", { method: "POST" });
+      setMissing(false);
+      setForgetMsg("Прежний архив убран из списка");
+    } catch (e) {
+      setForgetMsg(errText(e));
+    }
+  }
 
   const gb = (b: number) => (b / 1024 ** 3).toFixed(1) + " ГБ";
   const date = (iso?: string) =>
@@ -535,13 +567,16 @@ function StorageForm({ s, stats }: { s: Settings; stats: StorageStats }) {
 
   return (
     <div className={card}>
-      {stats.archive_missing && (
-        <p role="alert" className="text-sm text-red-600">
-          Прежних видео на диске нет. Проверьте, подключён ли диск с архивом, и перезапустите систему. Новые
-          видео пока сохраняются на другой диск. Если архив переехал на новый пустой диск, ничего делать не
-          нужно: сообщение пропадёт после следующего перезапуска.
-        </p>
+      {missing && (
+        <>
+          <p role="alert" className="text-sm text-red-600">
+            Прежних видео на диске нет. Проверьте, подключён ли диск с архивом, и перезапустите систему. Новые
+            видео пока сохраняются на другой диск. Если прежнего диска больше не будет, уберите его видео из списка.
+          </p>
+          <button className={btnLight + " self-start"} onClick={forget}>Убрать прежний архив из списка</button>
+        </>
       )}
+      {forgetMsg && <p role="status" className="text-sm text-neutral-600">{forgetMsg}</p>}
       {stats.disk_full && (
         <p role="alert" className="text-sm text-red-600">
           На диске кончилось место, запись остановлена. Освободите его или включите ниже удаление старых записей:

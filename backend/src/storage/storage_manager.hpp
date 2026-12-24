@@ -32,6 +32,9 @@ public:
     void stop();
 
     Stats stats();
+    // Прежнего диска больше не будет: убрать его записи из архива. false: видео снова на месте,
+    // и записи о них остались
+    bool forget_missing();
 
 private:
     void run();
@@ -43,9 +46,11 @@ private:
     // в базе записи есть, а на диске ни одного файла: после перезагрузки не
     // подключился диск с архивом, и пишем мы в пустую папку на системном
     void detect_missing_archive();
+    bool archive_returned(long long id);
+    void save_missing(long long id);  // 0 — архив на месте
     // удаляет события движения старше самого старого сегмента + их thumbnails
     // (иначе motion_events и JPEG-файлы копятся бесконечно)
-    void cleanup_old_events();
+    void cleanup_old_events(bool archive_gone = false);
     // удаляет HLS-сессии архива старше 2 часов (раньше чистились только при
     // создании новой сессии — без новых сессий .ts-чанки лежали бы вечно)
     void cleanup_hls_sessions();
@@ -62,6 +67,7 @@ private:
     // последняя запись с неподключённого диска, 0 — архив на месте
     std::atomic<long long> missing_up_to_id_{0};
     bool adopt_more_ = false;     // за цикл разобраны не все файлы
+    double adopted_until_ = 0;    // начало последнего возвращённого файла, пока разобраны не все
     bool adopt_waiting_ = false;  // камера ещё не настроена, возвращать файлы некуда
 
     EventFn event_fn_;

@@ -6,10 +6,13 @@ cd "$(dirname "$0")/.."
 [ $# -eq 1 ] && [ -f "$1" ] || { echo "usage: $0 <backup.tar.gz>"; exit 1; }
 BACKUP="$1"
 
+# Ctrl+C в терминале получают и запущенные команды. Эту обёртку он не задевает
+APART=$(command -v setsid >/dev/null && echo "setsid -w" || true)
+
 # Запускает базу с текущим .env и берёт имя и пароль у контейнера. Том postgres мог
 # быть создан с другим паролем (восстановление на новой машине): приводим его к .env
 start_postgres() {
-  docker compose up -d postgres
+  $APART docker compose up -d postgres
   PGUSER=$(docker exec homenvr-postgres printenv POSTGRES_USER)
   PGDB=$(docker exec homenvr-postgres printenv POSTGRES_DB)
   local pass
@@ -23,7 +26,41 @@ start_postgres() {
 }
 
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
+STOPPED=""  # система остановлена
+CHANGED=""  # настройки уже заменены, а база ещё нет
+
+# Настройки ровно такими, какими были: и вернуть прежние, и убрать появившиеся из бэкапа
+roll_back() {
+  cp -r "$OLD/config/." data/config/ || return 1
+  (cd "$TMP/config" && find . -type f) | while IFS= read -r f; do
+    [ -e "$OLD/config/$f" ] || rm -f "data/config/$f"
+  done
+  if [ -f "$OLD/env" ]; then cp "$OLD/env" .env || return 1; else rm -f .env; fi
+}
+
+# Что бы ни сорвалось (место, база, Ctrl+C), система должна работать: со старыми настройками,
+# если база осталась прежней, и с новыми, если она уже восстановлена
+finish() {
+  local code=$?
+  trap - EXIT
+  trap '' INT TERM HUP  # второе нажатие Ctrl+C не должно прервать и возврат
+  set +e
+  if [ -n "$CHANGED" ]; then
+    [ "$code" -ne 0 ] || code=1
+    echo "Восстановить не удалось, возвращаю прежние настройки и запускаю систему как была"
+    if ! roll_back; then
+      echo "ВНИМАНИЕ: прежние настройки вернулись не полностью (кончилось место?). Они сохранены в $OLD:"
+      echo "скопируйте config в data/config, env в .env и выполните docker compose up -d"
+      exit "$code"
+    fi
+    start_postgres
+  fi
+  [ -z "$STOPPED" ] || $APART docker compose up -d
+  rm -rf "$TMP"
+  exit "$code"
+}
+trap finish EXIT
+trap 'exit 130' INT TERM HUP
 # проверяем до остановки: с негодным файлом система должна остаться как была
 if ! tar -xzf "$BACKUP" -C "$TMP" 2>/dev/null || [ ! -s "$TMP/config/secret_key" ] ||
   [ "$(head -c 5 "$TMP/homenvr.dump" 2>/dev/null)" != PGDMP ]; then
@@ -41,10 +78,12 @@ mkdir -p "$OLD/config" data/config
 cp -r data/config/. "$OLD/config/"
 [ -f .env ] && cp .env "$OLD/env"
 
+STOPPED=1
 echo "==> Останавливаю backend/frontend"
 docker compose stop backend frontend nginx
 
 echo "==> Восстанавливаю конфигурацию"
+CHANGED=1
 cp -r "$TMP/config/." data/config/
 [ -f "$TMP/env" ] && cp "$TMP/env" .env
 # nginx.conf — часть версии программы: старый из бэкапа может не подойти к
@@ -57,19 +96,16 @@ fi
 echo "==> PostgreSQL restore"
 start_postgres  # имя базы и пароль теперь из бэкапа
 docker cp "$TMP/homenvr.dump" homenvr-postgres:/tmp/homenvr.dump
-# одной транзакцией: при ошибке база остаётся прежней, а не наполовину стёртой
-if ! docker exec homenvr-postgres pg_restore -U "$PGUSER" -d "$PGDB" --clean --if-exists --single-transaction /tmp/homenvr.dump; then
-  echo "База не восстановилась, возвращаю прежние настройки и запускаю систему как была"
-  cp -r "$OLD/config/." data/config/
-  if [ -f "$OLD/env" ]; then
-    cp "$OLD/env" .env
-    start_postgres
-  fi
-  docker compose up -d
-  exit 1
-fi
-docker exec homenvr-postgres rm -f /tmp/homenvr.dump
+# Одной транзакцией: при ошибке база остаётся прежней, а не наполовину стёртой. Прервать этот шаг
+# нельзя: pg_restore внутри контейнера всё равно дошёл бы до конца, и новая база осталась бы
+# со старым ключом шифрования
+trap '' INT TERM HUP
+$APART docker exec homenvr-postgres pg_restore -U "$PGUSER" -d "$PGDB" --clean --if-exists --single-transaction /tmp/homenvr.dump
+CHANGED=""
+trap 'exit 130' INT TERM HUP
+docker exec homenvr-postgres rm -f /tmp/homenvr.dump || true
 
 echo "==> Запускаю систему"
 docker compose up -d
+STOPPED=""
 echo "OK: восстановление завершено"

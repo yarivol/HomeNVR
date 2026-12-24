@@ -70,4 +70,12 @@ inline std::string with_host(const std::string& url, const std::string& host) {
            url.substr(from + old.size());
 }
 
+// Адрес потока, когда у камеры сменился IP: путь и порт те же. Адрес на другом узле
+// (например, у видеосервера) от IP камеры не зависит
+inline std::string moved(const std::string& url, const std::string& old_ip, const std::string& new_ip) {
+    if (old_ip.empty() || new_ip.empty()) return url;
+    const auto host = authority(url);
+    return host.substr(0, host.rfind(':')) == old_ip ? with_host(url, new_ip) : url;
+}
+
 }  // namespace rtsp

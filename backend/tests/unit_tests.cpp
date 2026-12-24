@@ -26,6 +26,7 @@
 #include "../src/recorder/audio_transcoder.hpp"
 #include "../src/recorder/dts_smoother.hpp"
 #include "../src/recorder/packet_tap.hpp"
+#include "../src/storage/segment_path.hpp"
 
 namespace {
 int failed = 0, passed = 0;
@@ -165,6 +166,10 @@ void test_rtsp() {
     CHECK(rtsp::with_credentials("rtsp://h/s?u=a@b", "cam", "x") == "rtsp://cam:x@h/s?u=a@b");
     CHECK(rtsp::with_credentials("rtsp://h/s", "", "x") == "rtsp://h/s");
     CHECK(rtsp::strip_credentials("rtsp://a:b@h/s") == "rtsp://h/s");
+    CHECK(rtsp::moved("rtsp://10.0.0.5:554/s?a=1", "10.0.0.5", "10.0.0.7") == "rtsp://10.0.0.7:554/s?a=1");
+    CHECK(rtsp::moved("rtsp://a:b@10.0.0.5/s", "10.0.0.5", "10.0.0.7") == "rtsp://a:b@10.0.0.7/s");
+    CHECK(rtsp::moved("rtsp://server/s", "10.0.0.5", "10.0.0.7") == "rtsp://server/s");
+    CHECK(rtsp::moved("rtsp://10.0.0.5/s", "10.0.0.5", "") == "rtsp://10.0.0.5/s");
     CHECK(proc::mask_credentials("open rtsp://a:b@h/s failed") == "open rtsp://***@h/s failed");
 }
 
@@ -463,15 +468,28 @@ void test_connection_sharing() {
     CHECK(s->level() == S::kSeparate && live_changes == 1);
     // камера не отказывает, а выбивает рекордер каждым новым подключением
     s = make();
-    for (int i = 0; i < 3; ++i, now += 10'000) { s->recorder_connected(); s->recorder_lost(true); }
-    CHECK(s->level() == S::kMotionFromLive && s->recorder_drops() == 3);
+    for (int i = 0; i < 3; ++i, now += 10'000) { s->recorder_connected(); s->knock(); s->recorder_lost(true); }
+    CHECK(s->level() == S::kMotionFromLive && s->recorder_drops() == 3 && s->evicts());
+    // проверка места у неё тоже выбивает запись: пробуем один раз через 6 часов
+    s->recorder_connected();
+    now += 3'600'000;
+    CHECK(!s->recheck_due());
+    now += 5 * 3'600'000;
+    CHECK(s->recheck_due());
+    s->recheck_done(false);
+    now += 100 * 3'600'000LL;
+    CHECK(!s->recheck_due() && s->evicts());
+    // плохая связь: запись обрывается, но перед этим никто не подключался
+    s = make();
+    for (int i = 0; i < 20; ++i, now += 40'000) { s->recorder_connected(); s->recorder_lost(true); }
+    CHECK(s->level() == S::kSeparate && !s->evicts());
     // сами переподключились после смены настроек: камера ни при чём
     s = make();
-    for (int i = 0; i < 9; ++i, now += 5'000) { s->recorder_connected(); s->recorder_lost(false); }
+    for (int i = 0; i < 9; ++i, now += 5'000) { s->recorder_connected(); s->knock(); s->recorder_lost(false); }
     CHECK(s->level() == S::kSeparate);
     // а обрыв раз в час ничего не меняет
     s = make();
-    for (int i = 0; i < 24; ++i, now += 3'600'000) { s->recorder_connected(); s->recorder_lost(true); }
+    for (int i = 0; i < 24; ++i, now += 3'600'000) { s->recorder_connected(); s->knock(); s->recorder_lost(true); }
     CHECK(s->level() == S::kSeparate);
     // камера и правда пускает одного: спрашиваем её всё реже
     s = shared();
@@ -479,6 +497,21 @@ void test_connection_sharing() {
     for (int minute = 0; minute < 24 * 60; ++minute, now += 60'000)
         if (s->recheck_due()) { s->recheck_done(false); ++asked; }
     CHECK(s->level() == S::kLiveFromRecorder && asked >= 3 && asked <= 8);
+
+    // 403 при работающем подключении значит «мест нет», а без него, как и 401, неверный пароль
+    CHECK(no_places(AVERROR_HTTP_FORBIDDEN, now - 5'000, now));
+    CHECK(!no_places(AVERROR_HTTP_FORBIDDEN, 0, now) && !no_places(AVERROR_HTTP_FORBIDDEN, now - 120'000, now));
+    CHECK(!no_places(AVERROR_HTTP_UNAUTHORIZED, now - 5'000, now));
+}
+
+// Рядом с архивом могут лежать чужие видео: своими считаем только файлы рекордера
+void test_segment_names() {
+    CHECK(storage::is_segment("camera/2026/12/24/21/2106.mp4") && storage::is_segment("camera/2026/12/24/21/2106_12.mp4"));
+    for (const char* other : {"film.mp4", "camera/film.mp4", "camera/2026/12/24/21/film.mp4", "camera/2026/12/24/21/2106.mkv",
+                              "camera/2026/12/24/21/2106_.mp4", "camera/2026/12/24/21/2106_1a.mp4",
+                              "camera/2026/12/24/21/2106 (1).mp4", "../camera/2026/12/24/21/2106.mp4",
+                              "camera/2026/12/24/21/x/2106.mp4", ""})
+        CHECK(!storage::is_segment(other));
 }
 
 // Отвод от рекордера: пакеты доходят целыми, а память за долгую работу не растёт
@@ -681,6 +714,16 @@ void test_probe_file() {
     }
     CHECK(media::keyframe_before(dir + "/empty.mp4", 3) == 3);  // нечитаемый файл: как просили
 
+    // опорный кадр в 2.333333 с: просмотр обязан начаться с него, а не с предыдущего
+    CHECK(sh("ffmpeg -v error -f lavfi -i testsrc=s=320x180:r=30:d=6 -c:v libx264 -g 70 -sc_threshold 0 "
+             "-movflags +frag_keyframe+empty_moov+default_base_moof+delay_moov third.mp4"));
+    const double key = media::keyframe_before(dir + "/third.mp4", 2.5);
+    CHECK(key > 2.3 && key < 2.4);
+    media::ArchiveRange third;
+    third.parts = {{dir + "/third.mp4", key, 3.3, 0, 6, 0}};
+    CHECK(media::render(third, dir + "/list.txt", {dir + "/out.mp4"}, 30, "test"));
+    CHECK(probe("out.mp4") > 0.7 && probe("out.mp4") < 1.3);
+
     media::VideoInfo info;
     CHECK(media::probe_file(dir + "/ok.mp4", info) == 0 && info.format == "h264 320x180 aac 44100/1");
     std::system(("rm -rf " + dir).c_str());
@@ -744,6 +787,7 @@ int main() {
     test_onvif_profiles();
     test_onvif_vendors();
     test_connection_sharing();
+    test_segment_names();
     test_live_clock();
     test_packet_tap();
     test_audio_gaps();

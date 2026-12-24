@@ -11,13 +11,17 @@ const POLL_MS = 1500;
 const MAX_FAILS = 10; // подряд: короткий перезапуск сервера скачивание не срывает
 const MAX_WAIT_MS = 30 * 60_000; // столько же backend даёт на сборку файла
 
-export async function downloadRange(from: number, to: number): Promise<void> {
+export async function downloadRange(from: number, to: number, onFile?: (url: string) => void): Promise<void> {
   const end = Math.min(to, Date.now());
-  for (let start: number | undefined = from; start !== undefined; ) start = await downloadFile(start, end);
+  for (let start: number | undefined = from; start !== undefined; ) start = await downloadFile(start, end, onFile);
 }
 
 // Возвращает момент, с которого нужен следующий файл
-async function downloadFile(from: number, to: number): Promise<number | undefined> {
+async function downloadFile(
+  from: number,
+  to: number,
+  onFile?: (url: string) => void
+): Promise<number | undefined> {
   const task = await apiJson<{ id: number; next?: number }>("/api/export", {
     method: "POST",
     body: JSON.stringify({ start: new Date(from).toISOString(), end: new Date(to).toISOString() }),
@@ -38,6 +42,7 @@ async function downloadFile(from: number, to: number): Promise<number | undefine
       a.href = st.download_url;
       a.download = "";
       a.click();
+      onFile?.(st.download_url);
       return task.next;
     }
     if (st.status === "FAILED") throw new Error("Не удалось подготовить файл. Возможно, за этот период нет записи");

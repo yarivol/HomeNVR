@@ -204,7 +204,7 @@ void Exporter::run() {
         bool busy = false;
         try {
             busy = process_next();
-            if (!busy) cleanup_expired();
+            cleanup_expired();  // и при полной очереди: старым файлам пора освободить место
             db_ok = true;
         } catch (const std::exception& e) {
             if (db_ok) spdlog::error("exporter: {}", e.what());  // не спамим каждые 2 с
