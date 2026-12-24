@@ -484,6 +484,7 @@ interface StorageStats {
   non_archive_bytes: number;
   usage_percent: number;
   archive_missing: boolean;
+  disk_full: boolean;
   oldest_recording?: string;
   newest_recording?: string;
 }
@@ -521,6 +522,12 @@ function StorageForm({ s, stats }: { s: Settings; stats: StorageStats }) {
           Прежних видео на диске нет. Проверьте, подключён ли диск с архивом, и перезапустите систему. Новые
           видео пока сохраняются на другой диск. Если архив переехал на новый пустой диск, ничего делать не
           нужно: сообщение пропадёт после следующего перезапуска.
+        </p>
+      )}
+      {stats.disk_full && (
+        <p role="alert" className="text-sm text-red-600">
+          На диске кончилось место, запись остановлена. Освободите его или включите ниже удаление старых записей:
+          запись продолжится сама в течение минуты.
         </p>
       )}
       <Row label="Занято на диске" value={`${stats.usage_percent}%`} />

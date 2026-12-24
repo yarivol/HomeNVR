@@ -346,7 +346,14 @@ check "мало места: старая копия убрана, архив о�
 check "старой копии нет" bash -c '! docker exec homenvr-backend test -e /data/hls/old'
 on_disk 'fallocate -l 500M /d/fill2'
 check "места нет совсем: просмотр отказан, база цела" test "$(watch_last)" = 503
-on_disk 'rm -f /d/fill /d/fill2'
+# иначе она доела бы диск до нуля, и база бы больше не поднялась
+check "запись остановлена, и об этом сказано" until_ok 20 body_has /api/storage '"disk_full":true'
+check "для базы держится запас" back test -s /data/thumbnails/.reserve
+on_disk 'fallocate -l $(($(df -k /d | awk "END { print \$4 }") - 20480))K /d/fill3'
+check "диск забит до конца: запас отдан базе" until_ok 20 bash -c '! docker exec homenvr-backend test -e /data/thumbnails/.reserve'
+check "войти и поменять настройки можно" until_ok 20 grep -q '"ok":true' <(api -X PATCH $BASE/api/admin/settings -d '{"overwrite_enabled":false}')
+on_disk 'rm -f /d/fill /d/fill2 /d/fill3'
+check "место появилось: запись пошла сама" until_ok 60 status_is recording running
 sql "UPDATE system_settings SET value='true' WHERE key='overwrite_enabled'" >/dev/null
 
 echo "=== база потеряна, а диск полон"

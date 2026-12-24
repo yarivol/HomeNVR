@@ -2,12 +2,14 @@
 #include "routes.hpp"
 
 #include "../auth/session.hpp"
+#include "../recorder/segment_recorder.hpp"
 #include "../storage/storage_manager.hpp"
 
 namespace api {
 
-void register_storage_routes(crow::SimpleApp& app, db::Database& db, StorageManager& storage) {
-    CROW_ROUTE(app, "/api/storage")([&db, &storage](const crow::request& req) {
+void register_storage_routes(crow::SimpleApp& app, db::Database& db, StorageManager& storage,
+                             const SegmentRecorder& recorder) {
+    CROW_ROUTE(app, "/api/storage")([&db, &storage, &recorder](const crow::request& req) {
         if (!auth::require_user(req, db)) return crow::response(401);
 
         const auto s = storage.stats();
@@ -23,6 +25,7 @@ void register_storage_routes(crow::SimpleApp& app, db::Database& db, StorageMana
                                        : std::uint64_t(0);
         res["usage_percent"] = static_cast<int>(s.usage_percent * 100);
         res["archive_missing"] = s.archive_missing;
+        res["disk_full"] = recorder.no_space();
         if (!s.oldest_recording.empty()) res["oldest_recording"] = s.oldest_recording;
         if (!s.newest_recording.empty()) res["newest_recording"] = s.newest_recording;
         return crow::response(200, res);

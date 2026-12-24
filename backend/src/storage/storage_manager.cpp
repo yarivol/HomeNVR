@@ -1,8 +1,10 @@
 #include "storage_manager.hpp"
 
 #include <spdlog/spdlog.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <cmath>
@@ -33,6 +35,7 @@ constexpr double kCleanupHysteresis = 0.05;
 constexpr double kCleanupArchiveShare = 0.1;
 constexpr size_t kMaxHlsSessions = 12;
 constexpr auto kOrphanAge = std::chrono::minutes(5);
+constexpr off_t kReserveFile = 64 * 1024 * 1024;
 constexpr int kMaxDeleteErrors = 3;  // столько файлов не удалилось — дело в диске
 constexpr int kAdoptPerCycle = 500;  // большой архив возвращаем порциями
 // время изменения файла и время в его имени расходятся — архив копировали,
@@ -349,6 +352,26 @@ void StorageManager::adopt_orphan_files() {
     }
 }
 
+// Запас для PostgreSQL. Диск может забить и что-то постороннее, например сборка образов при
+// обновлении. База без места падает и не поднимается, а без неё не очистить и архив. Файл
+// на 64 МБ лежит рядом с базой, и в последний момент мы отдаём это место ей
+void StorageManager::keep_reserve() {
+    const auto file = fs::path(thumbnails_path_) / ".reserve";
+    std::error_code ec;
+    const auto space = fs::space(thumbnails_path_, ec);
+    if (ec) return;
+    const bool exists = fs::exists(file, ec);
+    if (exists && space.available < static_cast<std::uintmax_t>(kReserveFile)) {
+        fs::remove(file, ec);
+        spdlog::error("storage: диск заполнен, базе отдан неприкосновенный запас");
+    } else if (!exists && space.available > 16ull * kReserveFile) {
+        const int fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+        if (fd < 0) return;
+        if (::posix_fallocate(fd, 0, kReserveFile) != 0) fs::remove(file, ec);
+        ::close(fd);
+    }
+}
+
 void StorageManager::run() {
     while (running_) {
         // исключение, вышедшее из потока, — это std::terminate всего backend'а
@@ -361,8 +384,12 @@ void StorageManager::run() {
         // файлы, о которых база не знает, возвращаем без пауз: пока это не сделано,
         // очистка не видит настоящих старых видео
         const int wait_sec = adopt_more_ ? 1 : kCheckIntervalSec;
-        for (int i = 0; i < wait_sec * 10 && running_; ++i)
+        for (int i = 0; i < wait_sec * 10 && running_; ++i) {
+            if (i % 50 == 0) keep_reserve();
+            // место кончилось и запись стоит: очистку не откладываем
+            if (i == 100 && !media::can_record(recordings_path_)) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
     }
 }
 

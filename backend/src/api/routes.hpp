@@ -26,7 +26,8 @@ void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::st
 void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::string& key_hex,
                             CameraManager& cam, LiveStream& live,
                             const std::function<void()>& reload_streams);
-void register_storage_routes(crow::SimpleApp& app, db::Database& db, StorageManager& storage);
+void register_storage_routes(crow::SimpleApp& app, db::Database& db, StorageManager& storage,
+                             const SegmentRecorder& recorder);
 void register_events_routes(crow::SimpleApp& app, db::Database& db,
                             const std::string& thumbnails_path);
 void register_stream_routes(crow::SimpleApp& app, db::Database& db, Exporter& exporter,

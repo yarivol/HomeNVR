@@ -39,6 +39,7 @@ export default function HomePage() {
   const [camera, setCamera] = useState<CameraInfo | null>(cachedCamera);
   const [events, setEvents] = useState<MotionEvent[]>(cachedEvents);
   const [archiveMissing, setArchiveMissing] = useState(false);
+  const [diskFull, setDiskFull] = useState(false);
   const [eventsLoaded, setEventsLoaded] = useState(cachedEvents.length > 0);
   // анимация появления — только при самом первом заходе, не при возвратах
   const [animate] = useState(!firstMountDone);
@@ -59,8 +60,11 @@ export default function HomePage() {
         .catch(() => {})
         .finally(() => setEventsLoaded(true));
     const loadStorage = () =>
-      apiJson<{ archive_missing: boolean }>("/api/storage")
-        .then((s) => setArchiveMissing(s.archive_missing))
+      apiJson<{ archive_missing: boolean; disk_full: boolean }>("/api/storage")
+        .then((s) => {
+          setArchiveMissing(s.archive_missing);
+          setDiskFull(s.disk_full);
+        })
         .catch(() => {});
     loadCamera();
     loadEvents();
@@ -88,6 +92,7 @@ export default function HomePage() {
           const { event } = JSON.parse(msg.data);
           if (event.startsWith("camera.")) loadCamera();
           if (event === "motion.ended") loadEvents();
+          if (event === "recording.error" || event === "recording.started") loadStorage();
         } catch {}
       };
       ws.onclose = () => {
@@ -144,6 +149,13 @@ export default function HomePage() {
       {archiveMissing && (
         <p role="alert" className="text-sm text-red-600">
           Диск с архивом не найден. Новые видео сохраняются на другой диск, прежние пока не откроются.
+        </p>
+      )}
+
+      {diskFull && (
+        <p role="alert" className="text-sm text-red-600">
+          На диске кончилось место, запись остановлена. Освободите его
+          {user.role === "ADMIN" ? " или включите в настройках удаление старых записей." : "."}
         </p>
       )}
 

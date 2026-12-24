@@ -12,6 +12,7 @@ extern "C" {
 }
 
 #include "../camera/av_utils.hpp"
+#include "../media/archive_range.hpp"
 
 namespace {
 constexpr int kReconnectSec = 10;
@@ -132,7 +133,7 @@ struct PacketHolder {
 }  // namespace
 
 SegmentRecorder::SegmentRecorder(db::Database& db, std::string recordings_path)
-    : db_(db), writer_(db, std::move(recordings_path)) {}
+    : db_(db), root_(std::move(recordings_path)), writer_(db, root_) {}
 
 std::string SegmentRecorder::state_str() const {
     switch (state_.load()) {
@@ -226,6 +227,16 @@ void SegmentRecorder::run() {
     while (running_) {
         reload_requested_ = false;
 
+        if (no_space_) {
+            if (!media::can_record(root_, true)) {
+                state_ = kError;
+                interruptible_sleep(5);
+                continue;
+            }
+            no_space_ = false;
+            spdlog::info("recorder: место на диске появилось, запись продолжается");
+        }
+
         const std::string url = current_url();
         if (url.empty()) {
             state_ = kStopped;
@@ -250,6 +261,7 @@ void SegmentRecorder::run() {
         if (!ok && running_ && !reload_requested_) {
             state_ = kError;
             emit("recording.error");
+            if (no_space_) continue;
             const bool stable = std::chrono::steady_clock::now() - started > kStableSession;
             interruptible_sleep(stable ? 1 : kReconnectSec);
         }
@@ -321,6 +333,12 @@ bool SegmentRecorder::record_session(const std::string& url, bool by_motion) {
             prebuf.push(pkt.p, is_video, sec);
             if (key) prebuf.prune(pre_buffer_sec);
             continue;
+        }
+
+        if (key && !media::can_record(root_)) {
+            no_space_ = true;
+            spdlog::error("recorder: на диске кончилось место, запись остановлена");
+            return false;
         }
 
         const double lead = prebuf.span_sec();

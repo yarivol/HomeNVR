@@ -180,6 +180,14 @@ bool has_space(const std::string& dir, long long need) {
     return ec || static_cast<double>(space.available) >= static_cast<double>(need) + kReserveBytes;
 }
 
+bool can_record(const std::string& dir, bool resume) {
+    std::error_code ec;
+    const auto space = fs::space(dir, ec);
+    if (ec) return true;  // пусть решает сама запись файла
+    const double reserve = std::min(kReserveBytes, static_cast<double>(space.capacity) * 0.03);
+    return static_cast<double>(space.available) >= (resume ? 1.3 * reserve : reserve);
+}
+
 bool render(const ArchiveRange& range, const std::string& list_file,
             const std::vector<std::string>& output_args, int timeout_sec, const std::string& log_tag,
             const std::atomic<bool>* keep_running) {

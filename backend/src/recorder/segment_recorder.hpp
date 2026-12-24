@@ -38,6 +38,9 @@ public:
     // Камера прямо сейчас отдаёт данные (видеопакет был в последние 10 с)
     bool receiving() const;
 
+    // На диске кончилось место, запись остановлена до его появления
+    bool no_space() const { return no_space_; }
+
 private:
     enum State { kStopped, kRunning, kError, kArmed };
 
@@ -54,6 +57,7 @@ private:
     void emit(const char* event);
 
     db::Database& db_;
+    std::string root_;
     SegmentWriter writer_;
 
     EventFn event_fn_;
@@ -63,6 +67,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> reload_requested_{false};
     std::atomic<bool> motion_active_{false};
+    std::atomic<bool> no_space_{false};
     std::atomic<long long> last_motion_end_ms_{0};  // steady-часы, 0 — движения ещё не было
     std::atomic<long long> last_packet_ms_{0};      // steady-часы, 0 — данных нет
     std::thread thread_;

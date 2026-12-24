@@ -36,6 +36,11 @@ ArchiveRange find_range(db::Database& db, const std::string& recordings_path,
 // Хватит ли места в каталоге, чтобы осталось и базе, и записи
 bool has_space(const std::string& dir, long long need);
 
+// Можно ли писать камеру. Последние 300 МБ (на маленьком диске 3%) не трогаем: без них
+// останавливается PostgreSQL, и тогда не войти и не поменять настройки. resume: запись уже
+// остановлена, для продолжения нужен запас, чтобы она не дёргалась туда-сюда
+bool can_record(const std::string& dir, bool resume = false);
+
 // Склейка кусков через ffmpeg concat (stream copy). output_args — всё, что
 // после "-c copy", включая выходной файл.
 bool render(const ArchiveRange& range, const std::string& list_file,
