@@ -144,6 +144,7 @@ export default function AdminPage() {
         {TABS.map((t) => (
           <button
             key={t.id}
+            aria-pressed={tab === t.id}
             onClick={() => setTab(t.id)}
             className={
               "rounded-full px-4 py-2 text-sm active:opacity-70 " +
@@ -392,31 +393,28 @@ function VideoTab() {
         {info.profile && `Профиль «${info.profile}», `}кодек {c.encoding}
       </p>
 
-      <label className="text-sm text-neutral-600">Разрешение</label>
-      {opts?.resolutions?.length ? (
-        <select className={input} value={res} onChange={(e) => setRes(e.target.value)}>
-          {!opts.resolutions.some((r) => `${r.width}x${r.height}` === res) && res && (
-            <option value={res}>{res} (текущее)</option>
-          )}
-          {opts.resolutions.map((r) => (
-            <option key={`${r.width}x${r.height}`} value={`${r.width}x${r.height}`}>
-              {r.width}x{r.height}
-            </option>
-          ))}
-        </select>
-      ) : (
-        <input className={input} value={res} onChange={(e) => setRes(e.target.value)} placeholder="1920x1080" />
-      )}
-
-      <label className="text-sm text-neutral-600">
-        FPS {opts?.fps_max ? `(допустимо ${opts.fps_min}-${opts.fps_max})` : ""}
-      </label>
-      <input className={input} type="number" value={fps} onChange={(e) => setFps(Number(e.target.value))} />
-
-      <label className="text-sm text-neutral-600">
-        Битрейт, кбит/с {opts?.bitrate_max ? `(допустимо ${opts.bitrate_min}-${opts.bitrate_max})` : ""}
-      </label>
-      <input className={input} type="number" value={bitrate} onChange={(e) => setBitrate(Number(e.target.value))} />
+      <Field label="Разрешение">
+        {opts?.resolutions?.length ? (
+          <select className={input} value={res} onChange={(e) => setRes(e.target.value)}>
+            {!opts.resolutions.some((r) => `${r.width}x${r.height}` === res) && res && (
+              <option value={res}>{res} (текущее)</option>
+            )}
+            {opts.resolutions.map((r) => (
+              <option key={`${r.width}x${r.height}`} value={`${r.width}x${r.height}`}>
+                {r.width}x{r.height}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <input className={input} value={res} onChange={(e) => setRes(e.target.value)} placeholder="1920x1080" />
+        )}
+      </Field>
+      <Field label={`FPS${opts?.fps_max ? ` (допустимо ${opts.fps_min}-${opts.fps_max})` : ""}`}>
+        <input className={input} type="number" value={fps} onChange={(e) => setFps(Number(e.target.value))} />
+      </Field>
+      <Field label={`Битрейт, кбит/с${opts?.bitrate_max ? ` (допустимо ${opts.bitrate_min}-${opts.bitrate_max})` : ""}`}>
+        <input className={input} type="number" value={bitrate} onChange={(e) => setBitrate(Number(e.target.value))} />
+      </Field>
 
       {msg && <p className="text-sm text-neutral-600">{msg}</p>}
       <button className={btn} disabled={busy} onClick={save}>
@@ -661,6 +659,7 @@ function UsersTab() {
   const [msg, setMsg] = useState("");
   const [passFor, setPassFor] = useState<UserRow | null>(null);
   const [pass, setPass] = useState("");
+  const [busy, setBusy] = useState(false);
 
   const load = useCallback(
     () => apiJson<{ users: UserRow[] }>("/api/admin/users").then((r) => setUsers(r.users)),
@@ -669,6 +668,8 @@ function UsersTab() {
   const loadError = useLoad(load);
 
   async function run(path: string, method: string, body: object | undefined, done: string) {
+    if (busy) return false; // второе нажатие вернуло бы ошибку поверх удачного первого
+    setBusy(true);
     setMsg("");
     try {
       await apiJson(path, { method, body: body && JSON.stringify(body) });
@@ -678,6 +679,8 @@ function UsersTab() {
     } catch (e) {
       setMsg(errText(e));
       return false;
+    } finally {
+      setBusy(false);
     }
   }
   const patch = (u: UserRow, body: object, done: string) => run(`/api/admin/users/${u.id}`, "PATCH", body, done);
@@ -720,13 +723,13 @@ function UsersTab() {
               </button>
               {u.id !== me?.id && (
                 <>
-                  <button onClick={() => patch(u, { role: u.role === "ADMIN" ? "USER" : "ADMIN" }, "Права изменены")}>
+                  <button disabled={busy} onClick={() => patch(u, { role: u.role === "ADMIN" ? "USER" : "ADMIN" }, "Права изменены")}>
                     {u.role === "ADMIN" ? "Снять права администратора" : "Сделать администратором"}
                   </button>
-                  <button onClick={() => patch(u, { enabled: !u.enabled }, "Сохранено")}>
+                  <button disabled={busy} onClick={() => patch(u, { enabled: !u.enabled }, "Сохранено")}>
                     {u.enabled ? "Отключить" : "Включить"}
                   </button>
-                  <button className="text-red-600"
+                  <button className="text-red-600" disabled={busy}
                     onClick={() => {
                       if (confirm(`Удалить пользователя ${u.username}?`))
                         run(`/api/admin/users/${u.id}`, "DELETE", undefined, "Пользователь удалён");
@@ -741,7 +744,7 @@ function UsersTab() {
                 <input className={input} type="password" autoComplete="new-password" minLength={8} required
                   placeholder="Новый пароль (минимум 8 символов)" value={pass}
                   onChange={(e) => setPass(e.target.value)} />
-                <button className={btn}>Сменить</button>
+                <button className={btn} disabled={busy}>Сменить</button>
               </form>
             )}
           </li>
@@ -759,7 +762,7 @@ function UsersTab() {
           <option value="USER">Пользователь</option>
           <option value="ADMIN">Администратор</option>
         </select>
-        <button className={btn}>Создать</button>
+        <button className={btn} disabled={busy}>Создать</button>
       </form>
     </div>
   );

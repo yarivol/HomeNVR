@@ -274,9 +274,7 @@ def autoplay_blocked(page, srv):
     assert page.get_by_role("button", name="Включить видео").count() == 0
 
 
-def several_files(page, srv):
-    """скачивание из двух частей: ссылки остаются на странице"""
-    srv.recordings = [record(1, yesterday + timedelta(hours=9), yesterday + timedelta(hours=11))]
+def two_part_export(srv):
     made = []
 
     def create(route):
@@ -286,6 +284,12 @@ def several_files(page, srv):
     for i in (1, 2):
         srv.custom[f"GET /api/export/{i}"] = lambda r, i=i: answer(r, {"status": "READY", "download_url": f"/api/export/{i}/file"})
         srv.custom[f"GET /api/export/{i}/file"] = lambda r: r.fulfill(body=b"mp4", headers={"Content-Disposition": "attachment"})
+
+
+def several_files(page, srv):
+    """скачивание из двух частей: ссылки остаются на странице"""
+    srv.recordings = [record(1, yesterday + timedelta(hours=9), yesterday + timedelta(hours=11))]
+    two_part_export(srv)
     page.goto(f"{BASE}/archive")
     page.locator("input[type=date]").fill(day(yesterday))
     page.locator("#range-from").fill("09:00:00")
@@ -293,6 +297,129 @@ def several_files(page, srv):
     page.get_by_role("button", name="Скачать MP4").click()
     expect(page.get_by_role("link", name="Часть 2")).to_be_visible(timeout=15_000)
     assert page.get_by_role("link", name="Часть 1").get_attribute("href") == "/api/export/1/file"
+
+
+def several_files_of_event(page, srv):
+    """у события то же самое: обе части можно скачать руками"""
+    srv.events = [record(7, midnight, midnight + timedelta(seconds=5))]
+    two_part_export(srv)
+    page.goto(f"{BASE}/events")
+    page.get_by_role("button", name="Скачать").click()
+    expect(page.get_by_role("link", name="Часть 2")).to_be_visible(timeout=15_000)
+
+
+def future_interval(page, srv):
+    """скачать то, чего ещё не было: причина названа прямо"""
+    srv.recordings = [record(1, midnight, None)]
+    page.goto(f"{BASE}/archive")
+    page.locator("#range-from").fill("23:59:58")
+    page.locator("#range-to").fill("23:59:59")
+    page.get_by_role("button", name="Скачать MP4").click()
+    expect(page.get_by_text("Это время ещё не наступило")).to_be_visible()
+    assert not srv.sent("POST /api/export")
+
+
+def failure_names_its_day(page, srv):
+    """файл не собрался, а открыт уже другой день: видно, о каком скачивании речь"""
+    srv.recordings = [record(1, yesterday + timedelta(hours=9), yesterday + timedelta(hours=11))]
+    srv.custom["POST /api/export"] = lambda r: answer(r, {"id": 1})
+    srv.custom["GET /api/export/1"] = lambda r: answer(r, {"status": "PROCESSING"})
+    page.goto(f"{BASE}/archive")
+    page.locator("input[type=date]").fill(day(yesterday))
+    page.locator("#range-from").fill("09:00:00")
+    page.locator("#range-to").fill("09:10:00")
+    page.get_by_role("button", name="Скачать MP4").click()
+    wait("готовность файла не спрашивают", 10, lambda: srv.sent("GET /api/export/1"))
+    page.locator("input[type=date]").fill(day(midnight))
+    srv.custom["GET /api/export/1"] = lambda r: answer(r, {"status": "FAILED"})
+    expect(page.get_by_text(f"Скачивание за {yesterday:%d.%m.%Y}")).to_be_visible(timeout=10_000)
+
+
+def keyboard_stays_in_the_day(page, srv):
+    """стрелка на шкале, пока место не выбрано, не уводит на вчера"""
+    srv.recordings = [record(1, yesterday + timedelta(hours=9), yesterday + timedelta(hours=11))]
+    page.goto(f"{BASE}/archive")
+    page.locator("input[type=date]").fill(day(yesterday))
+    page.get_by_role("slider").press("ArrowLeft")
+    wait("видео не запрошено", 10, lambda: srv.sessions)
+    assert page.locator("input[type=date]").input_value() == day(yesterday)
+    assert srv.sessions[0][0] == ms(yesterday + timedelta(hours=9)) / 1000, srv.sessions
+
+
+def live_error_goes_away(page, srv):
+    """эфир сломался и пошёл снова: сообщение об ошибке поверх видео не висит"""
+    page.add_init_script("""window.broken = true;
+        const append = SourceBuffer.prototype.appendBuffer;
+        SourceBuffer.prototype.appendBuffer = function (data) {
+          if (window.broken) throw new DOMException("сломано", "InvalidStateError");
+          return append.call(this, data);
+        };""")
+    page.goto(BASE)
+    error = page.get_by_text("Не удалось воспроизвести видео")
+    expect(error).to_be_visible(timeout=60_000)
+    page.evaluate("window.broken = false")
+    wait("эфир не вернулся", 60, lambda: page.evaluate("document.querySelector('video').currentTime > 0.5"))
+    expect(error).to_be_hidden(timeout=5_000)
+
+
+def native_player_retries(page, srv):
+    """родной плеер (iPhone): связь моргнула при открытии архива, видео всё равно играет"""
+    page.add_init_script("delete window.MediaSource; delete window.ManagedMediaSource; delete window.WebKitMediaSource")
+    srv.recordings = [record(1, yesterday + timedelta(hours=9), yesterday + timedelta(hours=11))]
+    tries = []
+
+    def playlist(route):
+        tries.append(1)
+        if len(tries) == 1:
+            return answer(route, {"error": "База данных временно недоступна"}, 503)
+        route.fulfill(body=srv.video["index.m3u8"], content_type="application/vnd.apple.mpegurl")
+    srv.custom["GET /stream/archive/s1/index.m3u8"] = playlist
+    page.goto(f"{BASE}/archive?at={iso(yesterday + timedelta(hours=10)).replace('+', '%2B')}")
+    wait("видео не пошло", 20, lambda: page.evaluate("document.querySelector('video')?.currentTime > 1"))
+    assert len(tries) > 1
+
+
+def expired_session_on_zones(page, srv):
+    """сессия кончилась на вкладке с одним только видео: открывается страница входа"""
+    tab(page, "Движение")
+    wait("эфир не запрошен", 10, lambda: srv.sent("GET /stream/live/index.m3u8"))
+    srv.custom["GET /stream/live/index.m3u8"] = lambda r: answer(r, {}, 401)
+    tab(page, "Движение")
+    page.wait_for_url("**/login", timeout=15_000)
+
+
+def double_click_creates_one_user(page, srv):
+    """двойное нажатие «Создать» не показывает ошибку поверх успеха"""
+    users = [{"id": 1, "username": "admin", "role": "ADMIN", "enabled": True}]
+    srv.custom["GET /api/admin/users"] = lambda r: answer(r, {"users": users})
+
+    def create(route):
+        name = route.request.post_data_json["username"]
+        if any(u["username"] == name for u in users):
+            return answer(route, {"error": "Пользователь уже существует"}, 409)
+        users.append({"id": 2, "username": name, "role": "USER", "enabled": True})
+        page.wait_for_timeout(300)
+        answer(route, {"ok": True})
+    srv.custom["POST /api/admin/users"] = create
+    tab(page, "Пользователи")
+    page.get_by_placeholder("Новый пользователь").fill("гость")
+    page.get_by_placeholder("Пароль (минимум 8 символов)").fill("password2")
+    page.get_by_role("button", name="Создать").dblclick()
+    expect(page.get_by_text("Пользователь гость создан")).to_be_visible()
+    page.wait_for_timeout(1000)
+    assert len(srv.sent("POST /api/admin/users")) == 1
+    expect(page.get_by_text("Пользователь гость создан")).to_be_visible()
+
+
+def blank_admin_name(page, srv):
+    """мастер: имя из одних пробелов не пускает дальше первого шага"""
+    srv.custom["GET /api/setup/status"] = lambda r: answer(r, {"completed": False})
+    page.goto(f"{BASE}/setup")
+    page.get_by_placeholder("Имя пользователя").fill("   ")
+    page.get_by_placeholder("Пароль (минимум 8 символов)").fill("password1")
+    page.get_by_placeholder("Пароль ещё раз").fill("password1")
+    page.get_by_role("button", name="Далее").click()
+    expect(page.get_by_text("Укажите имя пользователя")).to_be_visible()
 
 
 def sleeping_phone_gets_its_file(page, srv):
@@ -398,7 +525,7 @@ def video_settings(page, srv):
     srv.custom["GET /api/camera/video"] = lambda r: answer(r, {"onvif": True, "config": config})
     srv.custom["PATCH /api/camera/video"] = lambda r: answer(r, {"ok": True, "confirmed": False, "config": config})
     tab(page, "Видео")
-    fps = page.locator("input[type=number]").first
+    fps = page.get_by_label("FPS")
     fps.fill("")
     page.get_by_role("button", name="Применить на камере").click()
     expect(page.get_by_text("больше нуля")).to_be_visible()
@@ -448,7 +575,9 @@ SCENARIOS = [midnight_opens_next_day, finished_recording_plays_to_the_end, late_
              network_loss_on_playlist, event_buttons,
              autoplay_blocked, several_files, sleeping_phone_gets_its_file, logout_failure, events_without_websocket,
              only_changed_settings_are_sent, camera_form, camera_without_stream, rtsp_only_camera, video_settings,
-             tab_recovers, events_recover, forget_archive]
+             tab_recovers, events_recover, forget_archive, several_files_of_event, future_interval, failure_names_its_day,
+             keyboard_stays_in_the_day, live_error_goes_away, native_player_retries, expired_session_on_zones,
+             double_click_creates_one_user, blank_admin_name]
 
 if __name__ == "__main__":
     only = sys.argv[2:]

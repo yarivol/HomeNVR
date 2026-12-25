@@ -41,6 +41,13 @@ export default function HlsPlayer({ src, live = false, controls = true, rate = 1
     setBlocked(false);
 
     let worked = false;
+    let unplayable = false;
+    // Эфир мог пойти снова уже после ошибки. При незнакомом кодеке играет один звук, и причину
+    // чёрного экрана убирать нельзя
+    const onPlaying = () => {
+      if (!unplayable) setError("");
+    };
+    video.addEventListener("playing", onPlaying);
     const fail = (text: string) => {
       setError(text);
       handlers.current.onFail?.();
@@ -98,11 +105,17 @@ export default function HlsPlayer({ src, live = false, controls = true, rate = 1
           data.details === d.BUFFER_ADD_CODEC_ERROR ||
           data.details === d.BUFFER_INCOMPATIBLE_CODECS_ERROR
         ) {
+          unplayable = true;
           fail(CODEC_ERROR);
           hls.stopLoad();
           return;
         }
         const code = data.response?.code ?? 0;
+        if (code === 401) {
+          hls.stopLoad();
+          window.location.href = "/login"; // как в lib/api: сессия кончилась
+          return;
+        }
         // сам hls.js повторял бы запрос ещё полминуты
         if (!live && code >= 400 && code < 500) {
           hls.stopLoad();
@@ -126,6 +139,7 @@ export default function HlsPlayer({ src, live = false, controls = true, rate = 1
       return () => {
         clearInterval(watchdog);
         clearTimeout(retry);
+        video.removeEventListener("playing", onPlaying);
         hls.destroy();
       };
     }
@@ -140,8 +154,10 @@ export default function HlsPlayer({ src, live = false, controls = true, rate = 1
         if (startAt > 0) video.currentTime = startAt;
       };
       video.addEventListener("loadedmetadata", toStart);
+      let fails = 0;
       const onError = () => {
-        if (live) later(load);
+        // Код ответа здесь не узнать. В архиве это обрыв связи или уже удалённая копия
+        if (live || (!worked && ++fails <= 3)) later(load);
         else if (worked && handlers.current.onLost) lost();
         else fail("Не удалось воспроизвести видео");
       };
@@ -151,6 +167,7 @@ export default function HlsPlayer({ src, live = false, controls = true, rate = 1
       return () => {
         clearInterval(watchdog);
         clearTimeout(retry);
+        video.removeEventListener("playing", onPlaying);
         video.removeEventListener("loadedmetadata", toStart);
         video.removeEventListener("error", onError);
         video.removeAttribute("src");

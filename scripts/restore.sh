@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # HomeNVR restore (ТЗ §68): ./scripts/restore.sh data/backups/homenvr-backup-XXX.tar.gz
 set -euo pipefail
-cd "$(dirname "$0")/.."
 
 [ $# -eq 1 ] && [ -f "$1" ] || { echo "usage: $0 <backup.tar.gz>"; exit 1; }
-BACKUP="$1"
+BACKUP=$(realpath "$1")  # до перехода в папку проекта: путь мог быть от текущей
+cd "$(dirname "$0")/.."
 
 # Ctrl+C в терминале получают и запущенные команды. Эту обёртку он не задевает
 APART=$(command -v setsid >/dev/null && echo "setsid -w" || true)
@@ -17,8 +17,10 @@ start_postgres() {
   PGDB=$(docker exec homenvr-postgres printenv POSTGRES_DB)
   local pass
   pass=$(docker exec homenvr-postgres printenv POSTGRES_PASSWORD)
-  for i in $(seq 1 30); do
-    docker exec homenvr-postgres pg_isready -U "$PGUSER" -d "$PGDB" -q && break
+  # По сети: пока база создаётся впервые, отвечает временный сервер, а он слушает только сокет.
+  # После отключения питания база доигрывает журнал, это минуты
+  for i in $(seq 1 150); do
+    docker exec homenvr-postgres pg_isready -h 127.0.0.1 -U "$PGUSER" -d "$PGDB" -q && break
     sleep 2
   done
   echo "ALTER USER :\"u\" PASSWORD :'p'" |
@@ -88,22 +90,21 @@ cp -r "$TMP/config/." data/config/
 [ -f "$TMP/env" ] && cp "$TMP/env" .env
 # nginx.conf — часть версии программы: старый из бэкапа может не подойти к
 # текущим контейнерам, поэтому не перезаписываем, а кладём рядом
-if ! cmp -s "$TMP/nginx.conf" nginx/nginx.conf; then
+if [ -f "$TMP/nginx.conf" ] && ! cmp -s "$TMP/nginx.conf" nginx/nginx.conf; then
   cp "$TMP/nginx.conf" nginx/nginx.conf.from-backup
   echo "    nginx.conf в бэкапе другой, сохранён как nginx/nginx.conf.from-backup"
 fi
 
 echo "==> PostgreSQL restore"
 start_postgres  # имя базы и пароль теперь из бэкапа
-docker cp "$TMP/homenvr.dump" homenvr-postgres:/tmp/homenvr.dump
 # Одной транзакцией: при ошибке база остаётся прежней, а не наполовину стёртой. Прервать этот шаг
 # нельзя: pg_restore внутри контейнера всё равно дошёл бы до конца, и новая база осталась бы
 # со старым ключом шифрования
 trap '' INT TERM HUP
-$APART docker exec homenvr-postgres pg_restore -U "$PGUSER" -d "$PGDB" --clean --if-exists --single-transaction /tmp/homenvr.dump
+$APART docker exec -i homenvr-postgres pg_restore -U "$PGUSER" -d "$PGDB" --clean --if-exists --single-transaction \
+  < "$TMP/homenvr.dump"
 CHANGED=""
 trap 'exit 130' INT TERM HUP
-docker exec homenvr-postgres rm -f /tmp/homenvr.dump || true
 
 echo "==> Запускаю систему"
 docker compose up -d

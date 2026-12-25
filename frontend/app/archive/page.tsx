@@ -75,6 +75,8 @@ export default function ArchivePage() {
   const requestRef = useRef(0); // номер последнего запроса просмотра: поздние ответы отбрасываем
   const busyRef = useRef<Promise<unknown> | null>(null); // видео, которое сервер сейчас готовит
   const pendingRef = useRef<number | null>(null); // с какого момента играть, когда загрузится день
+  const dayRef = useRef(day);
+  dayRef.current = day;
   const failedRef = useRef(false); // копия видео на сервере уже не откроется
 
   // /archive?at=<ISO> — переход от события. Параметр читаем один раз и убираем
@@ -253,7 +255,7 @@ export default function ArchivePage() {
 
   // кусок доигран: пока смотрели, запись шла дальше, поэтому список берём свежий
   async function playNext(from: number) {
-    if (from > bounds!.to - 1000) return openOtherDay(bounds!.to);
+    if (from > bounds!.to - 1000 && Date.now() >= bounds!.to) return openOtherDay(bounds!.to);
     const request = requestRef.current;
     const fresh = await load().catch(() => null);
     // пока ждали ответа, выбрали другое время или день
@@ -302,7 +304,9 @@ export default function ArchivePage() {
     try {
       await downloadRange(range.from, range.to, (url) => setFiles((f) => [...f, url]));
     } catch (err) {
-      setMessage(err instanceof Error ? err.message : "Ошибка");
+      const text = err instanceof Error ? err.message : "Ошибка";
+      // пока файл готовился, могли открыть другой день
+      setMessage(day === dayRef.current ? text : `Скачивание за ${day.split("-").reverse().join(".")}: ${text}`);
     } finally {
       setExporting(false);
     }

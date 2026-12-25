@@ -9,7 +9,7 @@ import { dayBounds, hms, localDay } from "@/lib/time";
 import type { MotionEvent } from "@/lib/types";
 import { useAuth } from "@/lib/useAuth";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 const PAD = 10_000; // запас до и после события в скачанном файле
 const RETRY_MS = 5000;
@@ -24,6 +24,9 @@ export default function EventsPage() {
   const [events, setEvents] = useState<MotionEvent[] | null>(null);
   const [error, setError] = useState("");
   const [exporting, setExporting] = useState<number | null>(null);
+  const [files, setFiles] = useState<{ id: number; urls: string[] }>({ id: 0, urls: [] });
+  const dayRef = useRef(day);
+  dayRef.current = day;
 
   useEffect(() => {
     if (!user) return;
@@ -57,10 +60,15 @@ export default function EventsPage() {
   async function download(e: MotionEvent) {
     setExporting(e.id);
     setError("");
+    setFiles({ id: e.id, urls: [] });
     try {
-      await downloadRange(Date.parse(e.started_at) - PAD, Date.parse(e.ended_at ?? e.started_at) + PAD);
+      await downloadRange(Date.parse(e.started_at) - PAD, Date.parse(e.ended_at ?? e.started_at) + PAD, (url) =>
+        setFiles((f) => ({ id: e.id, urls: [...f.urls, url] }))
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Ошибка");
+      const text = err instanceof Error ? err.message : "Ошибка";
+      // пока файл готовился, могли открыть другой день
+      setError(day === dayRef.current ? text : `Скачивание за ${day.split("-").reverse().join(".")}: ${text}`);
     } finally {
       setExporting(null);
     }
@@ -112,6 +120,15 @@ export default function EventsPage() {
                   Смотреть
                 </Link>
               </div>
+              {files.id === e.id && files.urls.length > 1 && (
+                // второй файл подряд браузер мог и не сохранить
+                <p className="flex w-full flex-wrap gap-x-4 gap-y-1 text-sm text-neutral-600">
+                  Камера меняла формат видео, поэтому файлов несколько:
+                  {files.urls.map((url, i) => (
+                    <a key={url} href={url} download className="underline underline-offset-2">Часть {i + 1}</a>
+                  ))}
+                </p>
+              )}
             </li>
           ))}
         </ul>

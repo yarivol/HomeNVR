@@ -97,6 +97,10 @@ export default function SetupPage() {
                 return;
               }
               // иначе отказ пришёл бы только в самом конце, на шаге с камерой
+              if (!username.trim()) {
+                setError("Укажите имя пользователя");
+                return;
+              }
               const length = [...password].length;
               if (length < 8 || length > 128) {
                 setError("Пароль должен быть от 8 до 128 символов");

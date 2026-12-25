@@ -235,7 +235,8 @@ volumes:     # ./data/postgres, ./data/recordings, ./data/config
 - `restart: unless-stopped` везде (автозапуск после reboot)
 - nginx ищет `backend` и `frontend` через DNS Docker при работе, а не один раз при старте:
   после пересоздания контейнера с новым адресом перезапускать nginx не нужно
-- Health checks для backend (`GET /health`) и postgres
+- Health checks для backend (`GET /health`), postgres, frontend и nginx. Свою проверку (`/nginx-health`) nginx
+  проходит без backend'а, иначе autoheal перезапускал бы и его
 - Секреты через `.env` / Docker secrets (не в Git)
 - HTTPS (443) добавляется при привязке домена — post-MVP
 

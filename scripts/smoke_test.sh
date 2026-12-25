@@ -62,8 +62,8 @@ if [ -n "$PASS" ]; then
   t "GET live playlist"         200 "$BASE/stream/live/index.m3u8"
   grep -q '#EXTM3U' "$TMP/smoke_body" && { echo "PASS  плейлист валидный m3u8"; PASS_COUNT=$((PASS_COUNT+1)); } \
     || { echo "FAIL  плейлист невалидный"; FAIL_COUNT=$((FAIL_COUNT+1)); }
-  SEG=$(grep -oE '[^ ]+\.ts' "$TMP/smoke_body" | tail -1)
-  [ -n "$SEG" ] && t "GET live ts-сегмент $SEG" 200 "$BASE/stream/live/$SEG"
+  SEG=$(grep -oE '^[^# ]+\.(ts|m4s)' "$TMP/smoke_body" | tail -1)  # m4s у камер с H.265
+  t "GET live, свежий кусок $SEG" 200 "$BASE/stream/live/$SEG"
 
   echo "=== события и архив ==="
   t "GET /api/events"           200 "$BASE/api/events"

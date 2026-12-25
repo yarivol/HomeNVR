@@ -13,6 +13,7 @@ const MAX_WAIT_MS = 35 * 60_000; // backend даёт на сборку файл�
 
 export async function downloadRange(from: number, to: number, onFile?: (url: string) => void): Promise<void> {
   const end = Math.min(to, Date.now());
+  if (from >= end) throw new Error("Это время ещё не наступило");
   for (let start: number | undefined = from; start !== undefined; ) start = await downloadFile(start, end, onFile);
 }
 

@@ -25,10 +25,10 @@ if [ -n "$FAIL" ] && [[ "$*" == "$FAIL"* ]]; then exit 1; fi
 [ "$1 $2" != "exec -i" ] || cat > /dev/null
 [[ "$*" != *pg_restore* ]] || echo восстановлена >> "$LOG"
 """
-RESTORE = "exec homenvr-postgres pg_restore"
+RESTORE = "exec -i homenvr-postgres pg_restore"
 
 
-def case(name, new, had_env=True, slow="", fail="", sig=None, times=1, after=1.0):
+def case(name, new, had_env=True, slow="", fail="", sig=None, times=1, after=1.0, nginx=True, cwd="."):
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
         for folder in ("scripts", "nginx", "bin", "tmp", "data/config", "backup/config"):
@@ -41,13 +41,16 @@ def case(name, new, had_env=True, slow="", fail="", sig=None, times=1, after=1.0
         for file, text in {"config/secret_key": "новый", "config/extra": "x", "env": "новый", "nginx.conf": "nginx",
                            "homenvr.dump": "PGDMP"}.items():
             (d / "backup" / file).write_text(text)
+        if not nginx:
+            (d / "backup/nginx.conf").unlink()
         with tarfile.open(d / "backup.tar.gz", "w:gz") as tar:
             tar.add(d / "backup", ".")
         (d / "bin/docker").write_text(DOCKER)
         (d / "bin/docker").chmod(0o755)
         env = {**os.environ, "PATH": f"{d}/bin:{os.environ['PATH']}", "LOG": str(d / "log"), "SLOW": slow,
                "FAIL": fail, "TMPDIR": str(d / "tmp")}
-        run = subprocess.Popen(["bash", "scripts/restore.sh", "backup.tar.gz"], cwd=d, env=env, text=True,
+        up = os.path.relpath(d, d / cwd)
+        run = subprocess.Popen(["bash", f"{up}/scripts/restore.sh", f"{up}/backup.tar.gz"], cwd=d / cwd, env=env, text=True,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                start_new_session=True)
         run.stdin.write("yes\n")
@@ -76,8 +79,9 @@ failed = sum([
     case("то же, а .env раньше не было", new=False, had_env=False, fail=RESTORE),
     case("Ctrl+C во время pg_restore", new=True, slow=RESTORE, sig=signal.SIGINT),
     case("kill во время pg_restore", new=True, slow=RESTORE, sig=signal.SIGTERM),
-    case("ошибка сразу после восстановления", new=True, fail="exec homenvr-postgres rm"),
     case("Ctrl+C при остановке системы", new=False, slow="compose stop", sig=signal.SIGINT),
-    case("Ctrl+C дважды при копировании", new=False, slow="cp ", sig=signal.SIGINT, times=2, after=0.8),
+    case("Ctrl+C дважды, пока база принимает пароль", new=False, slow="exec -i homenvr-postgres psql",
+         sig=signal.SIGINT, times=2, after=0.8),
+    case("в бэкапе нет nginx.conf, а путь к нему от другой папки", new=True, nginx=False, cwd="nginx"),
 ])
 sys.exit(1 if failed else 0)

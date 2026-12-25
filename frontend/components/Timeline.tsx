@@ -65,7 +65,7 @@ export default function Timeline({ from, to, recorded, events, selection, positi
           const d = e.key === "ArrowLeft" ? -1 : e.key === "ArrowRight" ? 1 : 0;
           if (!d) return;
           e.preventDefault();
-          onSeek((position ?? from) + d * MIN);
+          onSeek(position === null ? from : position + d * MIN); // первое нажатие ставит на начало
         }}
       >
         {recorded.map((s) => bar(s, "inset-y-0 bg-neutral-400", s.from))}

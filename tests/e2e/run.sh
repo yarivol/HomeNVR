@@ -412,6 +412,8 @@ check "в архиве нет видео, которого не было" sql_is
 echo "=== отключение питания (SIGKILL) и новый адрес контейнера"
 sleep 15
 docker kill homenvr-backend >/dev/null
+check "nginx без backend'а исправен, и autoheal его не тронет" docker exec homenvr-nginx sh -c \
+  "$(docker inspect -f '{{index .Config.Healthcheck.Test 1}}' homenvr-nginx)"
 NET=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}' homenvr-nginx)
 docker run -d --rm --name homenvr-test-squatter --network "$NET" alpine sleep 600 >/dev/null # занимает прежний адрес
 docker start homenvr-backend >/dev/null
