@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 extern "C" {
@@ -65,7 +66,8 @@ private:
     double lead_sec_ = 0;
     std::chrono::steady_clock::time_point opened_{};
     double clock_offset_ = 0;  // часы сервера минус монотонные при открытии
-    std::optional<double> names_checked_;  // и при последней сверке имени файла с базой
+    std::optional<double> names_checked_;  // и при последней сверке имён файлов с базой
+    std::unordered_set<std::string> taken_;  // эти имена уже заняты
     std::vector<std::int64_t> last_dts_;  // по выходным потокам
     DtsSmoother smoother_;  // видео
     int write_errors_ = 0;

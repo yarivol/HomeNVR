@@ -28,8 +28,8 @@ public:
 
     explicit SegmentIndex(SaveFn save, std::chrono::milliseconds retry = std::chrono::seconds(2))
         : save_(std::move(save)), retry_(retry), thread_([this] { run(); }) {}
-    // Дописывает оставшееся. Если база не отвечает, ждать её незачем: незакрытые записи и файлы
-    // без строк приводятся в порядок при следующем запуске
+    // Дописывает оставшееся, по одной попытке на строку. Ждать базу дольше незачем: незакрытые
+    // записи и файлы без строк приводятся в порядок при следующем запуске
     ~SegmentIndex() {
         {
             std::lock_guard lock(mutex_);
@@ -76,10 +76,9 @@ private:
             }
             failing = !saved;
             lock.lock();
-            if (saved) continue;
+            if (saved || stop_) continue;
             // в конец: если дело в самой строке, остальные её не ждут
             if (find(row.path) == queue_.end()) queue_.push_back(std::move(row));
-            if (stop_) return;
             wake_.wait_for(lock, retry_, [this] { return stop_; });
         }
     }

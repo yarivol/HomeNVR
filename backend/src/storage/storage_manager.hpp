@@ -7,6 +7,7 @@
 #include <string>
 #include <thread>
 
+#include "../common/live_config.hpp"
 #include "../db/database.hpp"
 
 class StorageManager {
@@ -24,12 +25,10 @@ public:
         bool archive_missing = false;      // прежних файлов нет: диск не подключён
     };
 
-    StorageManager(db::Database& db, std::string recordings_path, std::string thumbnails_path,
-                   std::string hls_path);
+    StorageManager(db::Database& db, const LiveConfig& settings, std::string recordings_path,
+                   std::string thumbnails_path, std::string hls_path);
 
     void set_event_callback(EventFn fn) { event_fn_ = std::move(fn); }
-    // Вызывается раз в минуту после удаления истёкших сессий
-    void set_sessions_check(std::function<void()> fn) { sessions_fn_ = std::move(fn); }
     void start();
     void stop();
 
@@ -43,7 +42,6 @@ private:
     void check();  // один цикл проверки
     void keep_reserve();
     Stats collect();
-    double setting_double(const char* key, double fallback);
     void enforce_limit(const Stats& s);
     // в базе записи есть, а на диске ни одного файла: после перезагрузки не
     // подключился диск с архивом, и пишем мы в пустую папку на системном
@@ -62,6 +60,7 @@ private:
     void adopt_orphan_files();
 
     db::Database& db_;
+    const LiveConfig& settings_;
     std::string recordings_path_;
     std::string thumbnails_path_;
     std::string hls_path_;
@@ -73,7 +72,6 @@ private:
     bool adopt_waiting_ = false;  // камера ещё не настроена, возвращать файлы некуда
 
     EventFn event_fn_;
-    std::function<void()> sessions_fn_;
     std::atomic<bool> running_{false};
     std::thread thread_;
     bool warned_ = false;

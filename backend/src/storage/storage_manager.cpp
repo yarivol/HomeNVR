@@ -40,9 +40,9 @@ constexpr int kAdoptPerCycle = 500;  // большой архив возвращ
 constexpr char kMissingKey[] = "archive_missing_up_to";
 }  // namespace
 
-StorageManager::StorageManager(db::Database& db, std::string recordings_path, std::string thumbnails_path,
-                               std::string hls_path)
-    : db_(db), recordings_path_(std::move(recordings_path)),
+StorageManager::StorageManager(db::Database& db, const LiveConfig& settings, std::string recordings_path,
+                               std::string thumbnails_path, std::string hls_path)
+    : db_(db), settings_(settings), recordings_path_(std::move(recordings_path)),
       thumbnails_path_(std::move(thumbnails_path)), hls_path_(std::move(hls_path)) {}
 
 void StorageManager::start() {
@@ -65,7 +65,7 @@ void StorageManager::detect_missing_archive() {
 
         // Диска не было уже в прошлый раз. На системном с тех пор есть новые видео, поэтому
         // смотрим на прежние: иначе первый же перезапуск прятал бы предупреждение
-        const auto known = static_cast<long long>(setting_double(kMissingKey, 0));
+        const auto known = static_cast<long long>(settings_.number(kMissingKey, 0));
         if (known > 0) {
             if (!archive_returned(known)) {
                 missing_up_to_id_ = known;
@@ -132,18 +132,6 @@ void StorageManager::stop() {
     if (thread_.joinable()) thread_.join();
 }
 
-double StorageManager::setting_double(const char* key, double fallback) {
-    try {
-        return db_.tx([&](pqxx::work& w) {
-            return std::stod(
-                w.exec_params("SELECT value::text FROM system_settings WHERE key=$1", key)[0][0]
-                    .as<std::string>());
-        });
-    } catch (...) {
-        return fallback;
-    }
-}
-
 StorageManager::Stats StorageManager::collect() {
     Stats s;
     s.archive_missing = missing_up_to_id_ != 0;
@@ -181,22 +169,11 @@ StorageManager::Stats StorageManager::stats() {
 // Приоритет — непрерывность записи.
 // Триггер — ЛЮБОЕ из: usage >= max_storage_usage ИЛИ free < min_free_space (ТЗ §648).
 void StorageManager::enforce_limit(const Stats& s) {
-    const double max_usage = setting_double("max_storage_usage", 0.9);
-    const double min_free = setting_double("min_free_space", 0.1);
+    const double max_usage = settings_.number("max_storage_usage", 0.9);
+    const double min_free = settings_.number("min_free_space", 0.1);
     const double threshold = std::min(max_usage, 1.0 - min_free);
 
-    const auto overwrite_enabled = [&] {
-        try {
-            return db_.tx([](pqxx::work& w) {
-                return w.exec("SELECT value::text FROM system_settings WHERE key='overwrite_enabled'")[0][0]
-                           .as<std::string>() == "true";
-            });
-        } catch (...) {
-            return true;
-        }
-    }();
-
-    if (!overwrite_enabled || s.usage_percent < threshold) {
+    if (!settings_.flag("overwrite_enabled", true) || s.usage_percent < threshold) {
         // периодический debug-снимок: помогает понять, почему очистка (не) сработала
         spdlog::debug("storage: занято {:.1f}% (архив {:.1f} ГБ), порог {:.0f}%",
                       s.usage_percent * 100, s.archive_bytes / 1073741824.0, threshold * 100);
@@ -459,11 +436,10 @@ void StorageManager::check() {
         db_.tx([](pqxx::work& w) {
             w.exec("DELETE FROM sessions WHERE expires_at < now()");
         });
-        if (sessions_fn_) sessions_fn_();
     } catch (...) {}
 
     // уведомления storage.warning / storage.critical (ТЗ §41) — один раз на переход
-    const double max_usage = setting_double("max_storage_usage", 0.9);
+    const double max_usage = settings_.number("max_storage_usage", 0.9);
     const std::string payload =
         "{\"percent\":" + std::to_string(static_cast<int>(s.usage_percent * 100)) + "}";
 

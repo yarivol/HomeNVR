@@ -14,6 +14,7 @@
 #include <thread>
 
 #include "../camera/connection_sharing.hpp"
+#include "../common/live_config.hpp"
 #include "../db/database.hpp"
 #include "../recorder/packet_tap.hpp"
 
@@ -23,7 +24,7 @@ public:
     // Провайдер URL суб-потока; если суб-потока нет — основной (расшифрованный)
     using UrlProvider = std::function<std::string()>;
 
-    MotionDetector(db::Database& db, std::string thumbnails_path);
+    MotionDetector(db::Database& db, const LiveConfig& config, std::string thumbnails_path);
 
     void set_event_callback(EventFn fn) { event_fn_ = std::move(fn); }
     void set_url_provider(UrlProvider p) {
@@ -56,7 +57,7 @@ public:
     void stop();
     void reload();  // настройки motion/zones изменились
 
-    bool enabled();
+    bool enabled() const;
 
 private:
     void run();
@@ -65,16 +66,6 @@ private:
     bool detection_session(Source source, const std::string& url);
     std::string url_from(const UrlProvider& provider);
     void interruptible_sleep(int seconds);
-
-    // Настройки из system_settings (ТЗ §22, §23)
-    struct Settings {
-        double sensitivity = 0.5;  // 0.0..1.0
-        int min_event_sec = 3;     // минимальная длительность события
-        int cooldown_sec = 10;     // пауза между событиями
-        std::string zones_detect = "[]", zones_ignore = "[]";
-    };
-    void load_settings();
-    Settings settings_;  // только поток run()
 
     // Событие (ТЗ §24, §26): фактические начало и длительность движения
     struct Event {
@@ -85,6 +76,7 @@ private:
     void save_pending();
 
     db::Database& db_;
+    const LiveConfig& config_;
     std::string thumbnails_path_;
 
     std::deque<Event> pending_;  // ещё не попавшие в БД
@@ -100,7 +92,6 @@ private:
     std::atomic<double> lag_sec_{0};
     std::function<bool()> camera_alive_;
 
-    std::atomic<bool> enabled_{true};  // последнее известное значение настройки
     std::atomic<bool> running_{false};
     std::atomic<bool> reload_requested_{false};
     std::thread thread_;

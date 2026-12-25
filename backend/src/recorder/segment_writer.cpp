@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
+#include <unordered_set>
 
 extern "C" {
 #include <libavutil/mathematics.h>
@@ -40,27 +41,24 @@ double clock_offset() {
     return unix_now() - std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// Имя может быть занято видео с диска, который сейчас не подключён: файла не видно, а строка есть
-bool known_in_db(db::Database& db, const std::string& path) {
-    try {
-        return db.tx([&](pqxx::work& w) {
-            return !w.exec_params("SELECT 1 FROM recordings WHERE file_path=$1", path).empty();
-        });
-    } catch (const std::exception&) {
-        return false;  // база лежит, а писать всё равно надо
-    }
-}
-
-// Путь сегмента (ТЗ §19): camera/YYYY/MM/DD/HH/HHMM.mp4
-template <typename Taken>
-std::string make_segment_path(const std::string& root, Taken&& taken) {
+std::tm local_now() {
     const std::time_t now = std::time(nullptr);
     std::tm t{};
     localtime_r(&now, &t);
+    return t;
+}
 
+std::string hour_dir(const std::tm& t) {
     char dir[64];
     std::snprintf(dir, sizeof(dir), "camera/%04d/%02d/%02d/%02d", t.tm_year + 1900, t.tm_mon + 1,
                   t.tm_mday, t.tm_hour);
+    return dir;
+}
+
+// Путь сегмента (ТЗ §19): camera/YYYY/MM/DD/HH/HHMM.mp4
+std::string make_segment_path(const std::string& root, const std::unordered_set<std::string>& taken) {
+    const std::tm t = local_now();
+    const std::string dir = hour_dir(t);
     std::error_code ec;
     fs::create_directories(fs::path(root) / dir, ec);
 
@@ -71,11 +69,19 @@ std::string make_segment_path(const std::string& root, Taken&& taken) {
         else
             std::snprintf(name, sizeof(name), "%02d%02d_%d.mp4", t.tm_hour, t.tm_min, suffix);
         const auto rel = (fs::path(dir) / name).generic_string();
-        if (!fs::exists(fs::path(root) / rel, ec) && !taken(rel)) return rel;
+        if (!fs::exists(fs::path(root) / rel, ec) && !taken.contains(rel)) return rel;
     }
 }
 
-void save_row(db::Database& db, const SegmentIndex::Row& row) {
+void save_row(db::Database& db, const std::string& root, const SegmentIndex::Row& row) {
+    if (row.ended > 0) {
+        const bool known = db.tx([&](pqxx::work& w) {
+            return !w.exec_params("SELECT 1 FROM recordings WHERE file_path=$1", row.path).empty();
+        });
+        // Пока строка ждала базу, файл могла вернуть в архив и тут же стереть очистка
+        std::error_code ec;
+        if (!known && !fs::exists(fs::path(root) / row.path, ec) && !ec) return;
+    }
     db.tx([&](pqxx::work& w) {
         if (row.gone) {
             w.exec_params("DELETE FROM recordings WHERE file_path=$1", row.path);
@@ -105,7 +111,7 @@ void save_row(db::Database& db, const SegmentIndex::Row& row) {
 
 SegmentWriter::SegmentWriter(db::Database& db, std::string recordings_path)
     : db_(db), root_(std::move(recordings_path)), syncer_((fs::path(root_) / "camera").generic_string()),
-      index_([&db](const SegmentIndex::Row& row) { save_row(db, row); }) {}
+      index_([this](const SegmentIndex::Row& row) { save_row(db_, root_, row); }) {}
 
 // По монотонным часам: перевод системного времени назад иначе остановил бы
 // нарезку, и сегмент рос бы часами
@@ -126,13 +132,24 @@ void SegmentWriter::free_output() {
     audio_.reset();
 }
 
-// Минуты не повторяются, пока идут часы, поэтому базу об имени спрашиваем только после запуска и
-// перевода часов: ждать её ответа на каждом файле нельзя
+// Имя может быть занято видео с диска, который сейчас не подключён: файла не видно, а строка есть.
+// Пока часы идут вперёд, минуты не повторяются. Поэтому имена от текущего часа и дальше берём из
+// базы только после запуска и перевода часов: ждать её ответа на каждом файле нельзя
 std::string SegmentWriter::new_path() {
     const double offset = clock_offset();
-    const bool ask = !names_checked_ || std::abs(offset - *names_checked_) > kMaxStartFixSec;
-    names_checked_ = offset;
-    return make_segment_path(root_, [&](const std::string& rel) { return ask && known_in_db(db_, rel); });
+    if (!names_checked_ || std::abs(offset - *names_checked_) > kMaxStartFixSec) try {
+        taken_ = db_.tx([](pqxx::work& w) {
+            std::unordered_set<std::string> names;
+            for (const auto& r : w.exec_params("SELECT file_path FROM recordings WHERE file_path COLLATE \"C\" >= $1",
+                                               hour_dir(local_now())))
+                names.insert(r[0].as<std::string>());
+            return names;
+        });
+        names_checked_ = offset;
+    } catch (const std::exception& e) {  // писать всё равно надо, спросим на следующем файле
+        spdlog::warn("recorder: занятые имена файлов не прочитаны: {}", e.what());
+    }
+    return make_segment_path(root_, taken_);
 }
 
 bool SegmentWriter::open(AVFormatContext* in, int video_idx, int audio_idx, double lead_sec) {

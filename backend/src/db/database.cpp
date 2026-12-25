@@ -105,19 +105,18 @@ void Database::watch_loop() {
 }
 
 void Database::connect_with_retry(int attempts, int delay_sec) {
-    for (int i = 1; i <= attempts; ++i) {
+    for (int i = 1; i <= attempts && !conn_; ++i) {
         try {
             conn_ = std::make_unique<pqxx::connection>(url_);
-            spdlog::info("database connected");
-            reconnector_ = std::thread([this] { reconnect_loop(); });
-            watchdog_ = std::thread([this] { watch_loop(); });
-            return;
         } catch (const std::exception& e) {
             spdlog::warn("database not ready (attempt {}/{}): {}", i, attempts, e.what());
             std::this_thread::sleep_for(std::chrono::seconds(delay_sec));
         }
     }
-    throw std::runtime_error("cannot connect to database");
+    if (!conn_) throw std::runtime_error("cannot connect to database");
+    spdlog::info("database connected");
+    reconnector_ = std::thread([this] { reconnect_loop(); });
+    watchdog_ = std::thread([this] { watch_loop(); });
 }
 
 void Database::run_migrations(const std::string& dir) {

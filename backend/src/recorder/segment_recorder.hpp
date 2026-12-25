@@ -7,9 +7,9 @@
 #include <mutex>
 #include <string>
 #include <thread>
-#include <unordered_map>
 
 #include "../camera/connection_sharing.hpp"
+#include "../common/live_config.hpp"
 #include "../db/database.hpp"
 #include "packet_tap.hpp"
 #include "segment_writer.hpp"
@@ -19,7 +19,7 @@ public:
     using EventFn = std::function<void(const std::string& event, const std::string& payload)>;
     using UrlProvider = std::function<std::string()>;  // основной RTSP URL (расшифрованный)
 
-    SegmentRecorder(db::Database& db, std::string recordings_path);
+    SegmentRecorder(db::Database& db, const LiveConfig& settings, std::string recordings_path);
 
     void set_event_callback(EventFn fn) { event_fn_ = std::move(fn); }
     void set_url_provider(UrlProvider p) {
@@ -84,12 +84,10 @@ private:
     bool record_session(const std::string& url, bool by_motion);
     bool motion_now(int cooldown_sec) const;
     std::string current_url();
-    std::string setting(const char* key, const std::string& fallback);
-    int setting_int(const char* key, int fallback);
     bool interruptible_sleep(int seconds);  // true — разбудил camera_found()
     void emit(const char* event);
 
-    db::Database& db_;
+    const LiveConfig& settings_;
     std::string root_;
     SegmentWriter writer_;
 
@@ -98,7 +96,6 @@ private:
     std::function<long long()> others_ms_;
     std::function<double()> motion_lag_;
     RefusalCounter refusals_;      // только поток run()
-    std::unordered_map<std::string, std::string> settings_;  // последние известные; тоже
     Miss miss_ = Miss::Refused;    // почему сорвалась последняя сессия; тоже
     std::string video_codec_;
 

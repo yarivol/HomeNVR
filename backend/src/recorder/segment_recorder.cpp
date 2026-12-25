@@ -136,8 +136,8 @@ struct PacketHolder {
 };
 }  // namespace
 
-SegmentRecorder::SegmentRecorder(db::Database& db, std::string recordings_path)
-    : db_(db), root_(std::move(recordings_path)), writer_(db, root_) {}
+SegmentRecorder::SegmentRecorder(db::Database& db, const LiveConfig& settings, std::string recordings_path)
+    : settings_(settings), root_(std::move(recordings_path)), writer_(db, root_) {}
 
 std::string SegmentRecorder::state_str() const {
     const int state = state_;
@@ -188,30 +188,6 @@ std::string SegmentRecorder::current_url() {
     }
 }
 
-// Пока база недоступна, действуют прежние значения: иначе камера, пропавшая в это время, после
-// возвращения писалась бы не в том режиме
-std::string SegmentRecorder::setting(const char* key, const std::string& fallback) {
-    auto& value = settings_.try_emplace(key, fallback).first->second;
-    try {
-        // #>> '{}' — строка без кавычек JSON
-        value = db_.tx([&](pqxx::work& w) {
-            return w.exec_params("SELECT value #>> '{}' FROM system_settings WHERE key=$1", key)[0][0]
-                .as<std::string>();
-        });
-    } catch (const std::exception& e) {
-        spdlog::warn("recorder: настройка {} не прочитана, остаётся {}: {}", key, value, e.what());
-    }
-    return value;
-}
-
-int SegmentRecorder::setting_int(const char* key, int fallback) {
-    try {
-        return std::stoi(setting(key, std::to_string(fallback)));
-    } catch (const std::exception&) {
-        return fallback;
-    }
-}
-
 // Уведомления от MotionDetector (поток детектора — только атомики, без блокировок)
 void SegmentRecorder::on_motion_event(const std::string& event) {
     if (event == "motion.started") {
@@ -252,7 +228,7 @@ void SegmentRecorder::run() {
         bool ok = false;
         const auto started = std::chrono::steady_clock::now();
         try {
-            ok = record_session(url, setting("recording_mode", "continuous") == "motion");
+            ok = record_session(url, settings_.text("recording_mode", "continuous") == "motion");
         } catch (const std::exception& e) {
             spdlog::error("recorder: {}", e.what());
         }
@@ -286,10 +262,9 @@ void SegmentRecorder::run() {
 }
 
 bool SegmentRecorder::record_session(const std::string& url, bool by_motion) {
-    // до подключения: база может отвечать медленно, а камера ждать не будет
-    const int segment_sec = setting_int("segment_duration_sec", 300);
-    const int pre_buffer_sec = setting_int("pre_buffer_sec", 10);
-    const int cooldown_sec = setting_int("motion_cooldown_sec", 10) + kCooldownOverlapSec;
+    const auto segment_sec = static_cast<int>(settings_.number("segment_duration_sec", 300));
+    const auto pre_buffer_sec = static_cast<int>(settings_.number("pre_buffer_sec", 10));
+    const auto cooldown_sec = static_cast<int>(settings_.number("motion_cooldown_sec", 10)) + kCooldownOverlapSec;
 
     avx::Interrupt irq(&running_, &reload_requested_);
     Input in;

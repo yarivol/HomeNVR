@@ -59,15 +59,16 @@ event_shift() {
         -f null - 2>&1 </dev/null | sed -n 's/.*freeze_end: \([0-9.]*\).*/\1/p' | awk -v at="$at" '{ print (at > $1 ? at - $1 : $1 - at) }'
     done | sort -g | head -1
 }
-# самый большой промежуток между кадрами в видео, записанных после $1, с. Файлы длиннее 20 с
+# самый большой промежуток между кадрами в видео, записанных после $1, с. Файлы длиннее 20 с.
+# Нечитаемый файл считается дырой
 biggest_hole() {
   sql "SELECT file_path FROM recordings WHERE ended_at > '$1' AND duration > interval '20 s'" | while read -r file; do
     back ffprobe -v error -select_streams v -show_entries packet=dts_time -of csv=p=0 "/data/recordings/$file" </dev/null |
-      tr -d , | awk 'NR > 1 && $1 - p > m { m = $1 - p } { p = $1 } END { print m + 0 }'
+      tr -d , | awk 'NR > 1 && $1 - p > m { m = $1 - p } { p = $1 } END { print (NR > 200 ? m + 0 : 999) }'
   done | sort -g | tail -1
 }
 writes() { [ -n "$(back find /data/recordings/camera -name '*.mp4' -newermt '6 seconds ago')" ]; }
-thawed() { [ "$(docker inspect -f '{{.State.Paused}}' homenvr-postgres)" = false ]; }
+db_frozen() { [ "$(docker inspect -f '{{.State.Paused}}' homenvr-postgres)" = "$1" ]; }
 next_of() { sed -n 's/.*"next":\([0-9]*\).*/\1/p'; }
 finish() {
   if [ $failed -gt 0 ]; then
@@ -138,11 +139,12 @@ check "вход с пробелом после имени" grep -q '"ok":true' <
 check "обычный пользователь: настройки закрыты" test "$(guest -o /dev/null -w '%{http_code}' $BASE/api/admin/users)" = 403
 OTHER=$(sql "SELECT id FROM users WHERE username = 'Ваня'")
 token() { awk '/homenvr_session/ { print $7 }' "$1"; }
-python3 tests/e2e/ws_revoked.py "$(token "$JAR.guest")" "$(token "$JAR")" 150 >"$JAR.pages" 2>&1 &
+python3 tests/e2e/ws_revoked.py "$(token "$JAR.guest")" "$(token "$JAR")" 30 >"$JAR.pages" 2>&1 &
 PAGES=$!
 until_ok 20 grep -q ready "$JAR.pages"
 api -X PATCH $BASE/api/admin/users/$OTHER -d '{"password":"password3"}' >/dev/null
 check "ему сменили пароль: прежний вход не действует" test "$(guest -o /dev/null -w '%{http_code}' $BASE/api/auth/me)" = 401
+check "и открытая страница закрыта, а чужая нет" wait $PAGES
 guest -X POST $BASE/api/auth/login -d '{"username":"Ваня","password":"password3"}' >/dev/null
 api -X PATCH $BASE/api/admin/users/$OTHER -d '{"enabled":false}' >/dev/null
 api -X PATCH $BASE/api/admin/users/$OTHER -d '{"enabled":true}' >/dev/null
@@ -187,7 +189,6 @@ R=$(api -X POST $BASE/api/export -d "{\"start\":\"$T3\",\"end\":\"$T2\"}")
 ID=$(sed 's/.*"id":\([0-9]*\).*/\1/' <<<"$R")
 check "смена кодека: первый файл до стыка" until_ok 40 body_has "/api/export/$ID" READY
 check "смена кодека: дальше нужен второй файл" test -n "$(next_of <<<"$R")"
-check "открытая страница с прежним паролем закрыта, а чужая нет" wait $PAGES
 
 echo "=== камера сменила разрешение и звук, кодек прежний"
 api -X PATCH $BASE/api/camera -d '{"rtsp_url":"rtsp://camera:8554/main","rtsp_sub_url":""}' >/dev/null
@@ -364,10 +365,13 @@ check "для страницы камера всё это время на свя
 
 echo "=== база замолчала, не разрывая соединений"
 DB_DOWN=$(date -u +%FT%TZ)
+docker stop -t 5 homenvr-autoheal >/dev/null # иначе он перезапустил бы базу раньше, чем backend это заметит
 docker pause homenvr-postgres >/dev/null
 check "сайт не виснет вместе с ней" until_ok 25 code_is /api/auth/me 503
-# руками её никто не размораживает. За эту минуту запись переходит на новый файл
-check "autoheal сам перезапустил зависшую базу" until_ok 150 thawed
+sleep 50 # за это время запись переходит на новый файл
+check "база всё это время молчала" db_frozen true
+docker start homenvr-autoheal >/dev/null
+check "autoheal сам перезапустил зависшую базу" until_ok 100 db_frozen false
 check "база ожила: сессия жива" until_ok 60 code_is /api/auth/me 200
 check "видео за это время записано" until_ok 100 sql_ge \
   "SELECT count(*) FROM recordings WHERE started_at > '$DB_DOWN' AND ended_at IS NOT NULL" 1
@@ -386,13 +390,24 @@ check "база вернулась: видео появилось в архив�
 check "сессия жива" until_ok 40 code_is /api/auth/me 200
 check "backend не перезапускался" test "$RESTARTS" = "$(docker inspect -f '{{.State.StartedAt}}' homenvr-backend)"
 
+echo "=== настройки сохранились, а backend об этом не узнал"
+# так выходит, если связь с базой пропала на самом сохранении
+sql "UPDATE camera SET enabled = false" >/dev/null
+check "выключенная камера больше не пишется" until_ok 20 status_is recording stopped
+sql "UPDATE camera SET enabled = true" >/dev/null
+check "включили: запись идёт" until_ok 40 status_is recording running
+COUNT=$(segments)
+sleep 12
+check "без изменений запись не прерывается" test "$(segments)" -le $((COUNT + 1))
+
 echo "=== обрыв камеры"
 docker stop -t 2 homenvr-test-camera >/dev/null
 check "пропажа замечена" until_ok 60 status_is camera reconnecting
 docker start homenvr-test-camera >/dev/null
 check "запись возобновилась сама" until_ok 90 status_is recording running
 check "в архиве нет видео, которого не было" sql_is \
-  "SELECT count(*) FROM recordings a JOIN recordings b ON b.id > a.id AND b.started_at < a.ended_at - interval '1 s'" 0
+  "SELECT count(*) FROM recordings a JOIN recordings b ON (b.started_at, b.id) > (a.started_at, a.id)
+     AND b.started_at < a.ended_at - interval '1 s'" 0
 
 echo "=== отключение питания (SIGKILL) и новый адрес контейнера"
 sleep 15
@@ -442,7 +457,7 @@ check "файлы на месте" test "$(back find /data/recordings -name '*.m
 check "время возвращённых записей верное" sql_is "SELECT count(*) FROM recordings WHERE started_at < now() - interval '40 min'" 0
 
 echo "=== запись по движению"
-api -X PATCH $BASE/api/admin/settings -d '{"recording_mode":"motion"}' >/dev/null
+sql "UPDATE system_settings SET value = '\"motion\"' WHERE key = 'recording_mode'" >/dev/null
 check "в тишине ждёт" until_ok 60 status_is recording armed
 check "на движение включается" until_ok 60 status_is recording running
 check "и выключается" until_ok 60 status_is recording armed

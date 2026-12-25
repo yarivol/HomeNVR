@@ -5,7 +5,6 @@
 
 #include <spdlog/spdlog.h>
 
-#include <atomic>
 #include <chrono>
 #include <optional>
 #include <thread>
@@ -17,16 +16,13 @@
 #include "../camera/rtsp_probe.hpp"
 #include "../camera/rtsp_url.hpp"
 #include "../common/crypto.hpp"
+#include "../common/live_config.hpp"
 #include "../media/codecs.hpp"
 #include "../stream/live_stream.hpp"
 #include "common.hpp"
 
 namespace api {
 namespace {
-
-// Связь с базой пропала на самом сохранении, и сохранилось ли оно, неизвестно. Выключенная камера
-// тогда продолжала бы записываться, поэтому при первой возможности переподключаемся
-std::atomic<bool> g_unsure{false};
 
 struct Creds {
     std::string ip, user, pass;
@@ -80,34 +76,21 @@ std::optional<OnvifProfile> recording_profile(OnvifClient& onvif, const std::vec
     return first;
 }
 
-// Всё, от чего зависит подключение к камере. nullopt — прочитать не вышло,
-// тогда считаем, что изменилось всё
-std::optional<std::vector<std::string>> stream_config(db::Database& db, const std::string& key_hex) {
-    try {
-        const auto c = load_creds(db, key_hex).value_or(Creds{});
-        const auto enabled = db.tx([](pqxx::work& w) {
-            const auto r = w.exec("SELECT enabled::text FROM camera WHERE id=1");
-            return r.empty() ? std::string() : r[0][0].as<std::string>();
-        });
-        return std::vector<std::string>{c.ip, std::to_string(c.port), c.user, c.pass, enabled,
-                                        saved_url(db, key_hex, false), saved_url(db, key_hex, true)};
-    } catch (const pqxx::broken_connection&) {
-        throw;
-    } catch (const std::exception& e) {
-        spdlog::warn("camera: прежние настройки не прочитаны: {}", e.what());
-        return std::nullopt;
-    }
+// Всё, что известно о камере, одной строкой: сравнить, не настроил ли её кто-то ещё
+std::string snapshot(pqxx::work& w) {
+    return w.exec("SELECT COALESCE((SELECT c::text FROM camera c WHERE id=1), '') || "
+                  "COALESCE((SELECT string_agg(p::text, ' ' ORDER BY id) FROM camera_profiles p), '')")[0][0]
+        .as<std::string>();
 }
 
 }  // namespace
 
 void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::string& key_hex,
-                            CameraManager& cam, LiveStream& live,
+                            CameraManager& cam, LiveStream& live, LiveConfig& settings,
                             const std::function<void()>& reload_streams) {
     // GET /api/camera — настройки без секретов + текущий статус
-    CROW_ROUTE(app, "/api/camera")([&db, &key_hex, &cam, &live, &reload_streams](const crow::request& req) {
+    CROW_ROUTE(app, "/api/camera")([&db, &key_hex, &cam, &live](const crow::request& req) {
         if (!auth::require_user(req, db)) return json_error(401, "Нет авторизации");
-        if (g_unsure.exchange(false)) reload_streams();
 
         crow::json::wvalue res;
         res["status"] = cam.state_str();
@@ -165,7 +148,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
     // body: {name?, ip?, onvif_port?, username?, password?, rtsp_url?, rtsp_sub_url?, enabled?}
     // camera_found в ответе — потока для записи не было, и его искали через ONVIF
     CROW_ROUTE(app, "/api/camera").methods(crow::HTTPMethod::PATCH)(
-        [&db, &key_hex, &reload_streams](const crow::request& req) {
+        [&db, &key_hex, &settings](const crow::request& req) {
             if (!auth::require_admin(req, db)) return json_error(403, "Требуются права администратора");
 
             const auto body = json_object(req);
@@ -194,7 +177,6 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
             if (v_rtsp_sub.has_value() && !v_rtsp_sub->empty() && !rtsp::valid_url(*v_rtsp_sub))
                 return json_error(400, "RTSP URL должен начинаться с rtsp://");
 
-            const auto before = stream_config(db, key_hex);
             try {
                 db.tx([&](pqxx::work& w) {
                     // камера одна — строка с id=1 создаётся при первом сохранении
@@ -239,9 +221,6 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                 });
             } catch (const pqxx::data_exception&) {
                 return json_error(400, "Некорректные данные");
-            } catch (const db::CommitUnknown&) {
-                g_unsure = true;
-                throw;
             } catch (const pqxx::broken_connection&) {
                 throw;
             } catch (const std::exception& e) {
@@ -265,19 +244,16 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
             // Без поиска здесь отвечало бы «Сохранено», а запись так и не началась бы
             std::optional<bool> found;
             if (!v_rtsp && !v_enabled) try {
+                const auto before = db.tx(snapshot);
                 const auto c = load_creds(db, key_hex).value_or(Creds{});
                 if (!c.ip.empty() && saved_url(db, key_hex, false).empty()) {
                     found = false;
-                    const auto streams = discovery::find_streams(c.ip, c.port, c.user, c.pass);
                     // второй поток вписали или убрали руками: его не трогаем
                     const bool keep_sub = v_rtsp_sub || !saved_url(db, key_hex, true).empty();
+                    const auto streams = discovery::find_streams(c.ip, c.port, c.user, c.pass);
                     const bool current = db.tx([&](pqxx::work& w) {
                         // Поиск шёл секунды, и камеру могли настроить с другого устройства
-                        if (w.exec_params("SELECT 1 FROM camera WHERE id=1 AND ip_address=$1 AND onvif_port=$2 "
-                                          "AND username=$3", c.ip, c.port, c.user).empty()) return false;
-                        for (const auto& p : w.exec("SELECT rtsp_url_encrypted FROM camera_profiles "
-                                                    "WHERE camera_id=1 AND NOT is_substream"))
-                            if (crypto::try_decrypt(p[0].as<std::string>(), key_hex)) return false;
+                        if (snapshot(w) != before) return false;
                         discovery::save(w, key_hex, streams, keep_sub);
                         return true;
                     });
@@ -288,14 +264,8 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                 spdlog::error("camera: поиск потоков после сохранения не удался: {}", e.what());
             }
 
-            // Смена одного лишь названия не должна рвать запись. Прислать могут и всю форму
-            // без изменений, поэтому смотрим на значения, а не на то, что прислали
-            try {
-                if (g_unsure.exchange(false) || !before || stream_config(db, key_hex) != before) reload_streams();
-            } catch (const pqxx::broken_connection&) {
-                reload_streams();  // Настройки уже сохранены, сравнить их не удалось
-                throw;
-            }
+            // Смена одного лишь названия запись не рвёт: сравниваются значения
+            settings.try_refresh();
             crow::json::wvalue res;
             res["ok"] = true;
             if (found) res["camera_found"] = *found;
@@ -395,7 +365,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
     // POST /api/camera/autodetect — найти потоки через ONVIF и сохранить (ADMIN).
     // body: {ip?, onvif_port?, username?, password?}, пустое — из сохранённых
     CROW_ROUTE(app, "/api/camera/autodetect").methods(crow::HTTPMethod::POST)(
-        [&db, &key_hex, &reload_streams](const crow::request& req) {
+        [&db, &key_hex, &settings, &reload_streams](const crow::request& req) {
             if (!auth::require_admin(req, db)) return json_error(403, "Требуются права администратора");
             const auto body = json_object(req);
             if (!body) return json_error(400, "Некорректный JSON");
@@ -434,7 +404,8 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                 return json_error(500, "Внутренняя ошибка сервера");
             }
             spdlog::info("admin: потоки камеры найдены через ONVIF");
-            reload_streams();
+            settings.try_refresh();
+            reload_streams();  // и при прежних настройках: камера могла не принимать пароль, а теперь пускает
 
             crow::json::wvalue res;
             res["ok"] = true;

@@ -16,8 +16,7 @@
 
 #include "../auth/password_hash.hpp"
 #include "../auth/session.hpp"
-#include "../motion/motion_detector.hpp"
-#include "../recorder/segment_recorder.hpp"
+#include "../common/live_config.hpp"
 #include "common.hpp"
 
 namespace api {
@@ -121,8 +120,8 @@ std::string validate_setting(const std::string& key, const crow::json::rvalue& v
 
 }  // namespace
 
-void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetector& motion,
-                           SegmentRecorder& recorder, const std::string& logs_path) {
+void register_admin_routes(crow::SimpleApp& app, db::Database& db, LiveConfig& settings,
+                           const std::string& logs_path) {
     // GET /api/admin/settings — все настройки
     CROW_ROUTE(app, "/api/admin/settings")([&db](const crow::request& req) {
         if (!auth::require_admin(req, db)) return json_error(403, "Требуются права администратора");
@@ -147,7 +146,7 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetecto
 
     // PATCH /api/admin/settings {key: value, ...}
     CROW_ROUTE(app, "/api/admin/settings").methods(crow::HTTPMethod::PATCH)(
-        [&db, &motion, &recorder](const crow::request& req) {
+        [&db, &settings](const crow::request& req) {
             if (!auth::require_admin(req, db)) return json_error(403, "Требуются права администратора");
 
             const auto body = json_object(req);
@@ -169,9 +168,6 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetecto
             }
             if (!validation_error.empty()) return json_error(400, validation_error);
 
-            // Переподключение к камере — это дыра в архиве на пару секунд, поэтому
-            // запись трогаем, только если изменилось то, от чего она зависит
-            bool reload_recorder = false, reload_motion = false;
             try {
                 std::string changed;
                 db.tx([&](pqxx::work& w) {
@@ -186,10 +182,6 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetecto
                             "WHERE system_settings.value IS DISTINCT FROM $2::jsonb",
                             key, json_str);
                         if (r.affected_rows() == 0) continue;
-                        const std::string k = key;
-                        reload_recorder |= k == "recording_mode" || k == "segment_duration_sec" ||
-                                           k == "pre_buffer_sec" || k == "motion_cooldown_sec";
-                        reload_motion |= k.rfind("motion_", 0) == 0;
                         if (!changed.empty()) changed += ", ";
                         changed += std::string(key) + "=" + json_str;
                     }
@@ -202,9 +194,7 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, MotionDetecto
                 return json_error(500, "Внутренняя ошибка сервера");
             }
 
-            // настройки записи/motion применяются на лету
-            if (reload_motion) motion.reload();
-            if (reload_recorder) recorder.reload();
+            settings.try_refresh();  // запись и поиск движения подхватят на лету
 
             crow::json::wvalue res;
             res["ok"] = true;

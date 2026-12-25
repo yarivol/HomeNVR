@@ -9,6 +9,7 @@
 
 #include "../auth/password_hash.hpp"
 #include "../common/crypto.hpp"
+#include "../common/live_config.hpp"
 #include "../camera/discovery.hpp"
 #include "../camera/rtsp_url.hpp"
 #include "common.hpp"
@@ -25,7 +26,7 @@ bool has_users(db::Database& db) {
 }  // namespace
 
 void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::string& key_hex,
-                           const std::function<void()>& reload_streams) {
+                           LiveConfig& settings) {
     // GET /api/setup/status — нужен frontend'у, чтобы показать wizard
     CROW_ROUTE(app, "/api/setup/status")([&db] {
         crow::json::wvalue res;
@@ -35,7 +36,7 @@ void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::st
 
     // POST /api/setup {username, password, camera: {name, ip, onvif_port, username, password, rtsp_url, rtsp_sub_url}}
     CROW_ROUTE(app, "/api/setup").methods(crow::HTTPMethod::POST)(
-        [&db, &key_hex, &reload_streams](const crow::request& req) {
+        [&db, &key_hex, &settings](const crow::request& req) {
             if (has_users(db))
                 return json_error(403, "Система уже настроена");
 
@@ -146,7 +147,7 @@ void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::st
                 }
                 res["camera_found"] = found;
             }
-            reload_streams();
+            settings.try_refresh();
             return crow::response(200, res);
         });
 }

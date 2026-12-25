@@ -84,8 +84,8 @@ double live_delay(const std::string& playlist) {
 }
 }  // namespace
 
-MotionDetector::MotionDetector(db::Database& db, std::string thumbnails_path)
-    : db_(db), thumbnails_path_(std::move(thumbnails_path)) {}
+MotionDetector::MotionDetector(db::Database& db, const LiveConfig& config, std::string thumbnails_path)
+    : db_(db), config_(config), thumbnails_path_(std::move(thumbnails_path)) {}
 
 void MotionDetector::start() {
     if (running_.exchange(true)) return;
@@ -107,39 +107,7 @@ void MotionDetector::interruptible_sleep(int seconds) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
 }
 
-bool MotionDetector::enabled() {
-    try {
-        enabled_ = db_.tx([](pqxx::work& w) {
-            return w.exec("SELECT value::text FROM system_settings WHERE key='motion_enabled'")[0][0]
-                       .as<std::string>() == "true";
-        });
-    } catch (...) {
-        // база недоступна: включать выключенный поиск движения это не повод
-    }
-    return enabled_;
-}
-
-// При сбое БД остаются прежние значения: сбросив зоны на пустые, детектор
-// начал бы реагировать на область, которую просили не трогать
-void MotionDetector::load_settings() {
-    try {
-        settings_ = db_.tx([&](pqxx::work& w) {
-            Settings s = settings_;
-            for (const auto& row :
-                 w.exec("SELECT key, value::text FROM system_settings WHERE key LIKE 'motion\\_%'")) {
-                const auto key = row[0].as<std::string>(), value = row[1].as<std::string>();
-                if (key == "motion_sensitivity") s.sensitivity = std::stod(value);
-                else if (key == "motion_min_event_sec") s.min_event_sec = std::stoi(value);
-                else if (key == "motion_cooldown_sec") s.cooldown_sec = std::stoi(value);
-                else if (key == "motion_zones_detect") s.zones_detect = value;
-                else if (key == "motion_zones_ignore") s.zones_ignore = value;
-            }
-            return s;
-        });
-    } catch (const std::exception& e) {
-        spdlog::warn("motion: настройки не прочитаны, работаем с прежними: {}", e.what());
-    }
-}
+bool MotionDetector::enabled() const { return config_.flag("motion_enabled", true); }
 
 std::string MotionDetector::url_from(const UrlProvider& provider) {
     std::lock_guard lock(mutex_);
@@ -338,14 +306,12 @@ bool MotionDetector::detection_session(Source source, const std::string& url) {
     LiveClock clock(first_frame);
     lag_sec_ = from_live ? steady_sec() - first_frame : 0;
 
-    // Настройки перечитываются раз в 300 кадров: запрос на каждый кадр
-    // нагружал бы и БД, и API-потоки
-    load_settings();
-    MotionAnalyzer analyzer(settings_.sensitivity);
-    auto apply_zones = [&] {
-        analyzer.set_zones(parse_zones(settings_.zones_detect), parse_zones(settings_.zones_ignore));
-    };
-    apply_zones();
+    // Сменятся настройки, и поток откроется заново
+    const double min_event_sec = config_.number("motion_min_event_sec", 3);
+    const double cooldown_sec = config_.number("motion_cooldown_sec", 10);
+    MotionAnalyzer analyzer(config_.number("motion_sensitivity", 0.5));
+    analyzer.set_zones(parse_zones(config_.text("motion_zones_detect", "[]")),
+                       parse_zones(config_.text("motion_zones_ignore", "[]")));
 
     AVPacket* pkt = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
@@ -366,7 +332,7 @@ bool MotionDetector::detection_session(Source source, const std::string& url) {
         const double span_sec =
             std::chrono::duration<double>(event_last_motion - event_first).count();
         // ТЗ §22 «минимальная длительность события» — фильтр коротких срабатываний
-        if (span_sec >= settings_.min_event_sec) {
+        if (span_sec >= min_event_sec) {
             // пауза только после настоящего события: иначе случайный блик на
             // долю секунды прятал человека, вошедшего в кадр сразу за ним
             last_event_end = event_end;
@@ -386,7 +352,7 @@ bool MotionDetector::detection_session(Source source, const std::string& url) {
                          event_max_score);
         } else {
             spdlog::info("motion ended: {:.1f} с < min_event {} — событие не сохранено", span_sec,
-                         settings_.min_event_sec);
+                         min_event_sec);
         }
         if (event_fn_)
             event_fn_("motion.ended", "{\"score\":" + std::to_string(event_max_score) + "}");
@@ -428,18 +394,14 @@ bool MotionDetector::detection_session(Source source, const std::string& url) {
             // анализируем каждый 3-й кадр — достаточно для детекции, экономит CPU
             if (++frame_counter % 3 != 0) continue;
 
-            if (frame_counter % 300 == 0) {
-                load_settings();
-                apply_zones();
-                save_pending();
-            }
+            if (frame_counter % 300 == 0) save_pending();
 
             cv::Mat gray(MotionAnalyzer::kHeight, MotionAnalyzer::kWidth, CV_8UC1);
             if (!to_gray.scale(frame, gray)) continue;
             const double score = analyzer.feed(gray);  // 0..1
             const auto since_last = std::chrono::duration<double>(now - last_event_end).count();
 
-            if (score > analyzer.start_score() && !in_event && since_last >= settings_.cooldown_sec) {
+            if (score > analyzer.start_score() && !in_event && since_last >= cooldown_sec) {
                 in_event = true;
                 event_start = now;
                 event_first_wall = std::chrono::system_clock::now() -
@@ -458,7 +420,7 @@ bool MotionDetector::detection_session(Source source, const std::string& url) {
                 if (score <= analyzer.stop_score()) {
                     // тишина: закрываем событие, когда она длится >= min_event
                     const double quiet_sec = std::chrono::duration<double>(now - event_start).count();
-                    if (quiet_sec >= settings_.min_event_sec) finish_event(now);
+                    if (quiet_sec >= min_event_sec) finish_event(now);
                 } else {
                     // движение продолжается: обновляем таймер тишины и факт. границу
                     event_start = now;

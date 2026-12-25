@@ -10,18 +10,20 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
 #include <mutex>
-#include <optional>
+#include <stop_token>
+#include <thread>
 
 #include "api/common.hpp"
 #include "api/routes.hpp"
 #include "auth/session.hpp"
 #include "camera/camera_manager.hpp"
-#include "camera/rtsp_url.hpp"
 #include "common/config.hpp"
+#include "common/live_config.hpp"
 #include "common/crypto.hpp"
 #include "db/database.hpp"
 #include "recorder/segment_recorder.hpp"
@@ -33,6 +35,10 @@
 
 extern "C" {
 #include <libavutil/log.h>
+}
+
+namespace {
+constexpr auto kKeeperPeriod = std::chrono::seconds(5);
 }
 
 int main() {
@@ -86,9 +92,11 @@ int main() {
     // не отвечает, запись камеры не должна ждать его минутами
     setenv("PGCONNECT_TIMEOUT", "5", 0);
     db::Database db(cfg.database_url);
+    LiveConfig settings(db, key_hex);
     try {
         db.connect_with_retry();
         db.run_migrations(cfg.migrations_path);
+        settings.refresh();  // без настоящих настроек начинать нельзя: очистка удалила бы не то
     } catch (const std::exception& e) {
         spdlog::error("database: {}", e.what());
         return 1;
@@ -107,51 +115,12 @@ int main() {
     WsHub ws_hub;
     CameraManager cam;
 
-    // RTSP URL из БД: расшифровка + логин/пароль камеры, если их нет в самом
-    // адресе. URL никогда не логируем. Пусто — камера не настроена или выключена.
-    auto read_camera_url = [&db, &key_hex](bool prefer_sub) -> std::string {
-        return db.tx([&](pqxx::work& w) -> std::string {
-            const auto r = w.exec_params(
-                "SELECT p.rtsp_url_encrypted, c.username, c.password_encrypted "
-                "FROM camera c JOIN camera_profiles p ON p.camera_id = c.id "
-                "WHERE c.id = 1 AND c.enabled AND ($1 OR NOT p.is_substream) "
-                "ORDER BY p.is_substream DESC LIMIT 1",
-                prefer_sub);
-            if (r.empty()) return "";
-            const auto pass = r[0]["password_encrypted"].as<std::string>();
-            const auto url = crypto::try_decrypt(r[0]["rtsp_url_encrypted"].as<std::string>(), key_hex);
-            const auto password = crypto::try_decrypt(pass, key_hex);
-            if (!url || !password) {
-                static std::atomic<bool> warned{false};
-                if (!warned.exchange(true))
-                    spdlog::error("camera: пароль и адреса потоков зашифрованы другим ключом (data/config/secret_key)");
-                return "";
-            }
-            return rtsp::with_credentials(*url, r[0]["username"].as<std::string>(), *password);
-        });
-    };
-    // Пока база недоступна, подключаемся по последнему известному адресу. Иначе, пропади в это
-    // время и камера, запись стояла бы до возвращения базы
-    std::mutex known_mutex;
-    std::optional<std::string> known_url[2];
-    auto camera_url = [&](bool prefer_sub) {
-        try {
-            const std::string url = read_camera_url(prefer_sub);
-            std::lock_guard lock(known_mutex);
-            known_url[prefer_sub] = url;
-            return url;
-        } catch (const pqxx::broken_connection&) {
-            std::lock_guard lock(known_mutex);
-            if (!known_url[prefer_sub]) throw;
-            return *known_url[prefer_sub];
-        }
-    };
     // запись — основной поток; движение и live — суб-поток, если он есть (ТЗ §73.3)
     // Пока камера не принимает пароль, стучится к ней только менеджер камеры
-    auto main_rtsp_url = [&camera_url, &cam] { return cam.rejected() ? "" : camera_url(false); };
-    auto sub_rtsp_url = [&camera_url, &cam] { return cam.rejected() ? "" : camera_url(true); };
+    auto main_rtsp_url = [&settings, &cam] { return cam.rejected() ? "" : settings.camera_url(false); };
+    auto sub_rtsp_url = [&settings, &cam] { return cam.rejected() ? "" : settings.camera_url(true); };
     // Рекордер (Phase 3): пишет сегменты по 5 минут, stream copy
-    SegmentRecorder recorder(db, cfg.recordings_path);
+    SegmentRecorder recorder(db, settings, cfg.recordings_path);
     recorder.set_event_callback([&ws_hub](const std::string& event, const std::string& payload) {
         ws_hub.broadcast(event, payload);
     });
@@ -160,7 +129,7 @@ int main() {
     // Подключений камера может дать меньше, чем нам нужно: тогда они объединяются
     ConnectionSharing sharing;
 
-    cam.set_url_provider([&camera_url] { return camera_url(false); });
+    cam.set_url_provider([&settings] { return settings.camera_url(false); });
     cam.set_alive_check([&recorder] { return recorder.receiving(); });
     cam.set_event_callback([&ws_hub, &recorder](const std::string& event, const std::string& payload) {
         if (event == "camera.connected") recorder.camera_found();
@@ -169,19 +138,14 @@ int main() {
 
     // Хранилище (Phase 3): circular overwrite, предупреждения о заполнении,
     // чистка событий/thumbnails старше архива и устаревших HLS-сессий
-    StorageManager storage(db, cfg.recordings_path, cfg.thumbnails_path, cfg.hls_path);
+    StorageManager storage(db, settings, cfg.recordings_path, cfg.thumbnails_path, cfg.hls_path);
     storage.set_event_callback([&ws_hub](const std::string& event, const std::string& payload) {
         ws_hub.broadcast(event, payload);
-    });
-    // Доступ к /ws проверяется при подключении, а открытая страница держит его сутками
-    storage.set_sessions_check([&ws_hub, &db] {
-        for (const auto& token : ws_hub.tokens())
-            if (!auth::session_user(db, token)) ws_hub.drop(token);
     });
     storage.start();
 
     // Motion detection (Phase 4): предпочитаем суб-поток, fallback — основной (ТЗ §73.3)
-    MotionDetector motion(db, cfg.thumbnails_path);
+    MotionDetector motion(db, settings, cfg.thumbnails_path);
     motion.set_event_callback([&ws_hub, &recorder](const std::string& event, const std::string& payload) {
         recorder.on_motion_event(event);  // режим записи "по движению" (ТЗ §18)
         ws_hub.broadcast(event, payload);
@@ -209,6 +173,19 @@ int main() {
         motion.reload();
         if (live_changed) live.reload();
     });
+    const std::function<void()> reload_streams = [&] {
+        sharing.reset();
+        cam.reload();  // до остальных: снимает запрет после неверного пароля
+        recorder.reload();
+        motion.reload();
+        live.reload();
+    };
+    settings.set_on_change([&](const LiveConfig::Changed& changed) {
+        if (changed.camera) return reload_streams();
+        if (changed.motion) motion.reload();
+        // это дыра в архиве на пару секунд, поэтому только если изменилось то, от чего запись зависит
+        if (changed.recorder) recorder.reload();
+    });
     recorder.start();  // первым: запись важнее всего, а мест у камеры может не хватить
     cam.start();
     motion.start();
@@ -220,14 +197,6 @@ int main() {
         ws_hub.broadcast(event, payload);
     });
     exporter.start();
-
-    const std::function<void()> reload_streams = [&] {
-        sharing.reset();
-        cam.reload();  // до остальных: снимает запрет после неверного пароля
-        recorder.reload();
-        motion.reload();
-        live.reload();
-    };
 
     crow::SimpleApp app;
     // по две строки на каждый запрос: за ними в docker logs не видно важного, а плеер
@@ -303,13 +272,31 @@ int main() {
 
     // API
     api::register_auth_routes(app, db);
-    api::register_setup_routes(app, db, key_hex, reload_streams);
-    api::register_camera_routes(app, db, key_hex, cam, live, reload_streams);
+    api::register_setup_routes(app, db, key_hex, settings);
+    api::register_camera_routes(app, db, key_hex, cam, live, settings, reload_streams);
     api::register_storage_routes(app, db, storage, recorder);
     api::register_events_routes(app, db, cfg.thumbnails_path);
     api::register_stream_routes(app, db, exporter, recorder, cfg.live_path, cfg.hls_path,
                                 cfg.recordings_path);
-    api::register_admin_routes(app, db, motion, recorder, cfg.logs_path);
+    api::register_admin_routes(app, db, settings, cfg.logs_path);
+
+    // Раз в несколько секунд и в своём потоке: остальные могут ждать зависший диск
+    std::jthread keeper([&settings, &ws_hub, &db](const std::stop_token& stop) {
+        std::mutex mutex;
+        std::condition_variable_any wake;
+        std::unique_lock lock(mutex);
+        while (!wake.wait_for(lock, stop, kKeeperPeriod, [&stop] { return stop.stop_requested(); })) {
+            // Связь с базой могла пропасть на самом сохранении или сразу после него
+            settings.try_refresh();
+            // Доступ к /ws проверяется при подключении, а открытая страница держит его сутками
+            try {
+                for (const auto& token : ws_hub.tokens())
+                    if (!auth::session_user(db, token)) ws_hub.drop(token);
+            } catch (const std::exception& e) {
+                spdlog::debug("ws: доступ открытых страниц не проверен: {}", e.what());
+            }
+        }
+    });
 
     spdlog::info("listening on port {}", cfg.port);
 
@@ -321,6 +308,8 @@ int main() {
     // встанет и живое видео, и /health, и autoheal перезапустит здоровый backend
     app.port(cfg.port).multithreaded().concurrency(8).run();
 
+    keeper.request_stop();
+    keeper.join();
     exporter.stop();
     live.stop();
     motion.stop();

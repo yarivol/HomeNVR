@@ -21,6 +21,7 @@
 #include "../src/camera/onvif_client.hpp"
 #include "../src/camera/rtsp_url.hpp"
 #include "../src/common/crypto.hpp"
+#include "../src/common/live_config.hpp"
 #include "../src/common/process.hpp"
 #include "../src/media/archive_range.hpp"
 #include "../src/motion/live_clock.hpp"
@@ -669,6 +670,41 @@ void test_segment_index() {
         index.put(row("e", 7));
     }
     CHECK(log.back() == "e закрыт");
+    {   // даже если остановка застала негодную строку, а остальные ещё в очереди
+        hang = true;
+        SegmentIndex index(save, 1h);
+        index.put(row("bad"));
+        std::this_thread::sleep_for(20ms);
+        index.put(row("f", 8));
+        std::thread([&] {
+            std::this_thread::sleep_for(50ms);
+            hang = false;
+        }).detach();
+    }
+    CHECK(log.back() == "f закрыт");
+}
+
+void test_live_config() {
+    using State = LiveConfig::State;
+    const State base{{"10.0.0.5", "80", "u", "p", "true", "rtsp://a", "rtsp://b"}, "rtsp://u:p@a", "rtsp://u:p@b",
+                     {{"recording_mode", "continuous"}, {"motion_enabled", "true"}, {"motion_cooldown_sec", "10"},
+                      {"max_storage_usage", "0.9"}}};
+    const auto changed = [&](const auto& edit) {
+        State now = base;
+        edit(now);
+        const auto c = LiveConfig::compare(base, now);
+        return std::string(c.camera ? "к" : "") + (c.recorder ? "з" : "") + (c.motion ? "д" : "");
+    };
+    CHECK(changed([](State&) {}).empty());
+    CHECK(changed([](State& s) { s.camera[4] = "false"; s.main_url = s.sub_url = ""; }) == "к");
+    CHECK(changed([](State& s) { s.sub_url = ""; }) == "к");
+    CHECK(changed([](State& s) { s.settings["recording_mode"] = "motion"; }) == "з");
+    CHECK(changed([](State& s) { s.settings["motion_enabled"] = "false"; }) == "д");
+    CHECK(changed([](State& s) { s.settings["motion_cooldown_sec"] = "20"; }) == "зд");
+    CHECK(changed([](State& s) { s.settings.erase("motion_enabled"); }) == "д");
+    CHECK(changed([](State& s) { s.settings["motion_zones_detect"] = "[]"; }) == "д");
+    // от порога заполнения диска запись не зависит, рвать её незачем
+    CHECK(changed([](State& s) { s.settings["max_storage_usage"] = "0.5"; }).empty());
 }
 
 void test_live_clock() {
@@ -868,6 +904,7 @@ int main() {
     test_connection_sharing();
     test_segment_names();
     test_segment_index();
+    test_live_config();
     test_live_clock();
     test_packet_tap();
     test_audio_gaps();
