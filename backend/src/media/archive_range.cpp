@@ -21,6 +21,7 @@ namespace media {
 
 constexpr double kMinPartSec = 0.2;
 constexpr double kReserveBytes = 300.0 * 1024 * 1024;
+constexpr double kFragmentSec = 5;  // длиннее фрагментов в наших файлах не бывает, см. SegmentWriter
 
 namespace {
 // Конец последнего видеокадра, сек. Отрицательное — код ошибки чтения
@@ -30,8 +31,11 @@ double video_end(AVFormatContext* ctx, int stream) {
     AVStream* st = ctx->streams[stream];
     const double tb = av_q2d(st->time_base);
     // при открытии ffmpeg проходит все фрагменты, и метки кадров уже известны
-    if (const int n = avformat_index_get_entries_count(st); n > 0)
-        return std::max(kOneFrame, static_cast<double>(avformat_index_get_entry(st, n - 1)->timestamp) * tb);
+    if (const int n = avformat_index_get_entries_count(st); n > 0) {
+        const auto last = avformat_index_get_entry(st, n - 1)->timestamp;
+        const auto frame = n > 1 ? last - avformat_index_get_entry(st, n - 2)->timestamp : 0;
+        return std::max(kOneFrame, static_cast<double>(last + frame) * tb);
+    }
 
     AVPacket* pkt = av_packet_alloc();
     if (!pkt) return AVERROR(ENOMEM);
@@ -39,7 +43,7 @@ double video_end(AVFormatContext* ctx, int stream) {
     int rc;
     while ((rc = av_read_frame(ctx, pkt)) >= 0) {
         if (pkt->stream_index == stream && pkt->dts != AV_NOPTS_VALUE)
-            end = std::max({end, static_cast<double>(pkt->dts) * tb, kOneFrame});
+            end = std::max({end, static_cast<double>(pkt->dts + pkt->duration) * tb, kOneFrame});
         av_packet_unref(pkt);
     }
     av_packet_free(&pkt);
@@ -222,13 +226,16 @@ bool render(const ArchiveRange& range, const std::string& list_file,
         for (const auto& p : range.parts) {
             f << "file '" << p.path << "'\n";
             if (p.in > 0) f << "inpoint " << p.in << "\n";
-            // граница нужна всегда: активный сегмент растёт прямо во время чтения
-            f << "outpoint " << p.out << "\n";
+            // Граница нужна всегда: активный сегмент растёт прямо во время чтения. На первом же кадре
+            // за ней ffmpeg бросает файл, а звук последнего фрагмента лежит после видео. Поэтому
+            // читаем с запасом, а лишнее срезает -t
+            f << "outpoint " << p.out + (&p == &range.parts.back() ? kFragmentSec : 0) << "\n";
         }
         if (!f) return false;
     }
     std::vector<std::string> args = {"ffmpeg", "-loglevel", "error", "-y", "-f", "concat",
-                                     "-safe", "0", "-i", list_file, "-c", "copy"};
+                                     "-safe", "0", "-i", list_file, "-c", "copy",
+                                     "-t", std::to_string(range.duration())};
     if (range.codec == "hevc") args.insert(args.end(), {"-tag:v", "hvc1"});  // hev1 не играют устройства Apple
     args.insert(args.end(), output_args.begin(), output_args.end());
     const bool ok = proc::run(args, timeout_sec, log_tag, keep_running);

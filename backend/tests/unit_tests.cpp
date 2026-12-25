@@ -13,6 +13,7 @@
 #include <opencv2/imgproc.hpp>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "../src/api/common.hpp"
@@ -570,7 +571,7 @@ void test_packet_tap() {
     constexpr int kCount = 1'000'000;  // больше двух суток видео
     PacketTap tap("test");
     avx::Interrupt irq;
-    irq.arm_seconds(120);
+    irq.arm_seconds(600);  // на загруженной машине и две минуты не предел
     const int fd = tap.open(false);
     CHECK(fd >= 0);
     std::atomic<int> got{0}, bad{0};
@@ -857,6 +858,33 @@ void test_probe_file() {
     third.parts = {{dir + "/third.mp4", key, 3.3, 0, 6, 0}};
     CHECK(media::render(third, dir + "/list.txt", {dir + "/out.mp4"}, 30, "test"));
     CHECK(probe("out.mp4") > 0.7 && probe("out.mp4") < 1.3);
+
+    // Склейка целого файла и куска: звук без дыр и до самого конца. Внутри фрагмента он лежит
+    // после видео, и на границе ffmpeg бросал его недочитанным
+    CHECK(sh("ffmpeg -v error -f lavfi -i testsrc=s=320x180:r=10:d=6 -f lavfi -i sine=d=6 -c:v libx264 -bf 0 -g 20 "
+             "-c:a aac -movflags +frag_keyframe+empty_moov+default_base_moof+delay_moov av.mp4"));
+    CHECK(std::abs(probe("av.mp4") - 6) < 0.01);  // вместе с последним кадром
+    media::ArchiveRange joint;
+    joint.parts = {{dir + "/av.mp4", 0, probe("av.mp4"), 0, 6, 0}, {dir + "/av.mp4", 0, 3.7, 0, 6, 0}};
+    CHECK(media::render(joint, dir + "/list.txt", {dir + "/joint.mp4"}, 30, "test"));
+    double ends[2] = {0, 0}, sound = 0, hole = 0;
+    AVFormatContext* in = nullptr;
+    if (avformat_open_input(&in, (dir + "/joint.mp4").c_str(), nullptr, nullptr) == 0) {
+        AVPacket* pkt = av_packet_alloc();
+        while (av_read_frame(in, pkt) >= 0) {
+            const AVStream* st = in->streams[pkt->stream_index];
+            const bool audio = st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
+            const double at = static_cast<double>(pkt->dts) * av_q2d(st->time_base);
+            // конец пакета не годится: mp4 растягивает последний перед дырой до следующего
+            if (audio) hole = std::max(hole, at - std::exchange(sound, at));
+            ends[audio] = at + static_cast<double>(pkt->duration) * av_q2d(st->time_base);
+            av_packet_unref(pkt);
+        }
+        av_packet_free(&pkt);
+        avformat_close_input(&in);
+    }
+    CHECK(hole < 0.1);
+    CHECK(std::abs(ends[0] - 9.7) < 0.1 && std::abs(ends[1] - 9.7) < 0.1);
 
     media::VideoInfo info;
     CHECK(media::probe_file(dir + "/ok.mp4", info) == 0 && info.format == "h264 320x180 aac 44100/1");

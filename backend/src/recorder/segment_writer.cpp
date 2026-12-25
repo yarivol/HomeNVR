@@ -31,6 +31,7 @@ constexpr double kMaxStartFixSec = 10;
 constexpr auto kStartSettled = std::chrono::seconds(3);
 // видео закончилось раньше закрытия файла: камера молчала до таймаута чтения
 constexpr double kMaxTailSec = 2;
+constexpr double kFrameSec = 0.04;  // длина последнего кадра, она нигде не записана
 
 double unix_now() {
     return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -346,7 +347,7 @@ void SegmentWriter::close() {
     meta_.ended = unix_now();
     // Камера пропала: файл закрывается через десятки секунд после последнего
     // кадра, и архив обещал бы видео, которого нет
-    const double video_end = meta_.started + video_end_us_ / 1e6;
+    const double video_end = meta_.started + video_end_us_ / 1e6 + kFrameSec;
     if (std::abs(meta_.ended - video_end) > kMaxTailSec) meta_.ended = video_end;
     index_.put(meta_);
     spdlog::info("segment closed: {}", meta_.path);
