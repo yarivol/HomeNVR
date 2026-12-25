@@ -25,7 +25,7 @@ public:
         bool archive_missing = false;      // прежних файлов нет: диск не подключён
     };
 
-    StorageManager(db::Database& db, const LiveConfig& settings, std::string recordings_path,
+    StorageManager(db::Database& db, LiveConfig& settings, std::string recordings_path,
                    std::string thumbnails_path, std::string hls_path);
 
     void set_event_callback(EventFn fn) { event_fn_ = std::move(fn); }
@@ -60,7 +60,7 @@ private:
     void adopt_orphan_files();
 
     db::Database& db_;
-    const LiveConfig& settings_;
+    LiveConfig& settings_;
     std::string recordings_path_;
     std::string thumbnails_path_;
     std::string hls_path_;

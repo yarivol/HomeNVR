@@ -40,7 +40,7 @@ constexpr int kAdoptPerCycle = 500;  // большой архив возвращ
 constexpr char kMissingKey[] = "archive_missing_up_to";
 }  // namespace
 
-StorageManager::StorageManager(db::Database& db, const LiveConfig& settings, std::string recordings_path,
+StorageManager::StorageManager(db::Database& db, LiveConfig& settings, std::string recordings_path,
                                std::string thumbnails_path, std::string hls_path)
     : db_(db), settings_(settings), recordings_path_(std::move(recordings_path)),
       thumbnails_path_(std::move(thumbnails_path)), hls_path_(std::move(hls_path)) {}
@@ -169,11 +169,15 @@ StorageManager::Stats StorageManager::stats() {
 // Приоритет — непрерывность записи.
 // Триггер — ЛЮБОЕ из: usage >= max_storage_usage ИЛИ free < min_free_space (ТЗ §648).
 void StorageManager::enforce_limit(const Stats& s) {
-    const double max_usage = settings_.number("max_storage_usage", 0.9);
-    const double min_free = settings_.number("min_free_space", 0.1);
-    const double threshold = std::min(max_usage, 1.0 - min_free);
+    const auto limit = [this] {
+        return std::min(settings_.number("max_storage_usage", 0.9), 1.0 - settings_.number("min_free_space", 0.1));
+    };
+    const auto allowed = [this] { return settings_.flag("overwrite_enabled", true); };
+    // Стёртое не вернуть, поэтому настройки сначала сверяем: базы могло не быть, когда их меняли
+    if (s.usage_percent >= limit()) settings_.refresh();
+    const double threshold = limit();
 
-    if (!settings_.flag("overwrite_enabled", true) || s.usage_percent < threshold) {
+    if (!allowed() || s.usage_percent < threshold) {
         // периодический debug-снимок: помогает понять, почему очистка (не) сработала
         spdlog::debug("storage: занято {:.1f}% (архив {:.1f} ГБ), порог {:.0f}%",
                       s.usage_percent * 100, s.archive_bytes / 1073741824.0, threshold * 100);
@@ -192,7 +196,8 @@ void StorageManager::enforce_limit(const Stats& s) {
     const double archive_usage =
         s.total_bytes ? static_cast<double>(s.archive_bytes) / static_cast<double>(s.total_bytes) : 0;
     const double cleanup_target = threshold - std::min(kCleanupHysteresis, archive_usage * kCleanupArchiveShare);
-    while (running_ && usage > cleanup_target && deleted < 1000 && errors < kMaxDeleteErrors) {
+    // перезапись могли запретить, пока стираем
+    while (running_ && allowed() && usage > cleanup_target && deleted < 1000 && errors < kMaxDeleteErrors) {
         // самый старый закрытый сегмент (текущий не трогаем: ended_at IS NOT NULL).
         // Записи с неподключённого диска места здесь не занимают, а диск ещё вернётся
         auto oldest = db_.tx([&](pqxx::work& w) -> std::optional<std::pair<long long, std::string>> {
@@ -230,7 +235,7 @@ void StorageManager::enforce_limit(const Stats& s) {
             usage -= static_cast<double>(size) / static_cast<double>(s.total_bytes);
     }
 
-    nothing_to_delete_ = deleted == 0 && errors == 0;
+    nothing_to_delete_ = deleted == 0 && errors == 0 && allowed();
     if (deleted > 0)
         spdlog::info("storage cleanup: {} segments deleted, usage now {:.1f}%",
                      deleted, usage * 100);

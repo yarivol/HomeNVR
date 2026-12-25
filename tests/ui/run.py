@@ -570,6 +570,51 @@ def forget_archive(page, srv):
     assert len(srv.sent("POST /api/storage/forget")) == 1
 
 
+def links_survive_another_day(page, srv):
+    """второй файл собрался, когда открыт уже другой день: ссылки на обе части на месте"""
+    srv.recordings = [record(1, yesterday + timedelta(hours=9), yesterday + timedelta(hours=11)), record(2, midnight, None)]
+    two_part_export(srv)
+    ready = srv.custom["GET /api/export/2"]
+    srv.custom["GET /api/export/2"] = lambda r: answer(r, {"status": "PROCESSING"})
+    page.goto(f"{BASE}/archive")
+    page.locator("input[type=date]").fill(day(yesterday))
+    page.locator("#range-from").fill("09:00:00")
+    page.locator("#range-to").fill("09:10:00")
+    page.get_by_role("button", name="Скачать MP4").click()
+    wait("второй файл не готовится", 15, lambda: srv.sent("GET /api/export/2"))
+    page.locator("input[type=date]").fill(day(midnight))
+    srv.custom["GET /api/export/2"] = ready
+    expect(page.get_by_role("link", name="Часть 2")).to_be_visible(timeout=10_000)
+    expect(page.get_by_role("link", name="Часть 1")).to_be_visible()
+    expect(page.get_by_text(f"файлов за {yesterday:%d.%m.%Y}")).to_be_visible()
+
+
+def saved_but_not_reread(page, srv):
+    """сохранилось, а обновить список не вышло: это не ошибка сохранения"""
+    srv.custom["GET /api/admin/users"] = lambda r: answer(
+        r, {"users": [{"id": 1, "username": "admin", "role": "ADMIN", "enabled": True}]})
+
+    def create(route):
+        srv.custom["GET /api/admin/users"] = lambda r: answer(r, {"error": "База данных временно недоступна"}, 503)
+        answer(route, {"ok": True})
+    srv.custom["POST /api/admin/users"] = create
+    tab(page, "Пользователи")
+    page.get_by_placeholder("Новый пользователь").fill("гость")
+    page.get_by_placeholder("Пароль (минимум 8 символов)").fill("password2")
+    page.get_by_role("button", name="Создать").click()
+    expect(page.get_by_text("Пользователь гость создан. Обновить данные на экране не удалось")).to_be_visible()
+
+
+def expired_session_on_iphone(page, srv):
+    """родной плеер (iPhone): сессия кончилась, открывается страница входа"""
+    page.add_init_script("delete window.MediaSource; delete window.ManagedMediaSource; delete window.WebKitMediaSource")
+    srv.custom["GET /stream/live/index.m3u8"] = lambda r: answer(r, {}, 401)
+    tab(page, "Движение")
+    wait("эфир не запрошен", 10, lambda: srv.sent("GET /stream/live/index.m3u8"))
+    srv.custom["GET /api/auth/me"] = lambda r: answer(r, {}, 401)
+    page.wait_for_url("**/login", timeout=15_000)
+
+
 SCENARIOS = [midnight_opens_next_day, finished_recording_plays_to_the_end, late_answer_is_ignored,
              new_choice_beats_the_end, lost_copy_continues, lost_copy_is_requested_again, same_moment_after_failure,
              network_loss_on_playlist, event_buttons,
@@ -577,7 +622,8 @@ SCENARIOS = [midnight_opens_next_day, finished_recording_plays_to_the_end, late_
              only_changed_settings_are_sent, camera_form, camera_without_stream, rtsp_only_camera, video_settings,
              tab_recovers, events_recover, forget_archive, several_files_of_event, future_interval, failure_names_its_day,
              keyboard_stays_in_the_day, live_error_goes_away, native_player_retries, expired_session_on_zones,
-             double_click_creates_one_user, blank_admin_name]
+             double_click_creates_one_user, blank_admin_name, links_survive_another_day, saved_but_not_reread,
+             expired_session_on_iphone]
 
 if __name__ == "__main__":
     only = sys.argv[2:]

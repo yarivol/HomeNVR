@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "../src/api/common.hpp"
+#include "../src/camera/camera_manager.hpp"
 #include "../src/camera/connection_sharing.hpp"
 #include "../src/camera/discovery.hpp"
 #include "../src/camera/onvif_client.hpp"
@@ -522,6 +523,23 @@ void test_connection_sharing() {
 }
 
 // Рядом с архивом могут лежать чужие видео: своими считаем только файлы рекордера
+// Настройки сменили, пока идёт подключение: его итог относится к прежним, и показывать его нельзя
+void test_camera_reload() {
+    CameraManager cam;
+    std::atomic<int> tries{0};
+    std::string events;
+    cam.set_url_provider([&] {
+        if (tries++ == 0) cam.reload();
+        return "rtsp://127.0.0.1:1/x";  // отказ приходит сразу
+    });
+    cam.set_event_callback([&](const std::string& event, const std::string&) { events += event + " "; });
+    cam.start();
+    for (int i = 0; i < 100 && (tries < 2 || cam.state() != CameraState::Reconnecting); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    cam.stop();
+    CHECK(events == "camera.reconnecting camera.disconnected ");  // второе при остановке
+}
+
 void test_segment_names() {
     CHECK(storage::is_segment("camera/2026/12/24/21/2106.mp4") && storage::is_segment("camera/2026/12/24/21/2106_12.mp4"));
     for (const char* other : {"film.mp4", "camera/film.mp4", "camera/2026/12/24/21/film.mp4", "camera/2026/12/24/21/2106.mkv",
@@ -583,7 +601,8 @@ void test_packet_tap() {
         if (i % 2 == 0) pkt->flags |= AV_PKT_FLAG_KEY;  // чаще некуда: каждый опорный кадр копился в указателе
         tap.push(in, 0, -1, pkt);
         av_packet_unref(pkt);
-        while (i - got > 5000 && !avx::Interrupt::check(&irq)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        // под конец ждём почти каждый: недочитанное отвод при закрытии бросает
+        while (i - got > (i < kCount - 10'000 ? 5000 : 100) && !avx::Interrupt::check(&irq)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         if (i == kCount / 10) before = rss_mb();
     }
     const double grown = rss_mb() - before;
@@ -902,6 +921,7 @@ int main() {
     test_onvif_profiles();
     test_onvif_vendors();
     test_connection_sharing();
+    test_camera_reload();
     test_segment_names();
     test_segment_index();
     test_live_config();

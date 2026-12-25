@@ -28,9 +28,9 @@ public:
     void set_on_change(std::function<void(const Changed&)> fn);
 
     // Перечитать из базы и применить то, что изменилось. Исключение: база не ответила
-    void refresh();
+    Changed refresh();
     // То же без исключений: настройки уже сохранены, а сверка повторяется каждые несколько секунд
-    void try_refresh();
+    Changed try_refresh();
 
     // Адрес потока с логином и паролем, его нельзя писать в лог. prefer_sub: второй поток, если он есть
     std::string camera_url(bool prefer_sub) const;

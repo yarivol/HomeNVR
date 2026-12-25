@@ -60,6 +60,10 @@ function useLoad(load: () => Promise<unknown>): string {
   return error;
 }
 
+// Изменение уже принято сервером. Если не вышло перечитать данные, это не ошибка сохранения
+const reread = (load: () => Promise<unknown>) =>
+  load().then(() => "", () => ". Обновить данные на экране не удалось, перезагрузите страницу");
+
 // Настройки грузим до показа формы: если показать значения по умолчанию, а
 // запрос упал, «Сохранить» молча затрёт ими настоящие
 function useSettings(): { settings: Settings | null; error: string } {
@@ -223,18 +227,17 @@ function CameraTab() {
     const before = payload(loaded.current);
     const body = Object.fromEntries(Object.entries(payload()).filter(([k, v]) => v !== before[k]));
     const r = await apiJson<{ camera_found?: boolean }>("/api/camera", { method: "PATCH", body: JSON.stringify(body) });
-    await load();
-    return r.camera_found === undefined
+    const stale = await reread(load);
+    return (r.camera_found === undefined
       ? "Сохранено"
       : r.camera_found
         ? "Сохранено, поток камеры найден"
-        : "Сохранено, но поток камеры найти не удалось. Проверьте адрес, логин и пароль или укажите RTSP URL";
+        : "Сохранено, но поток камеры найти не удалось. Проверьте адрес, логин и пароль или укажите RTSP URL") + stale;
   };
   // Отдельная кнопка, а не вся форма: то, что в неё уже вписали, не теряем
   const patchOne = (body: object, done: string) => async () => {
     await apiJson("/api/camera", { method: "PATCH", body: JSON.stringify(body) });
-    setInfo(await apiJson<CameraInfo>("/api/camera"));
-    return done;
+    return done + (await reread(async () => setInfo(await apiJson<CameraInfo>("/api/camera"))));
   };
   const test = async () =>
     cameraTestText(
@@ -247,8 +250,8 @@ function CameraTab() {
       { method: "POST", body: JSON.stringify({ ip, onvif_port, username, ...(password ? { password } : {}) }) }
     );
     if (name !== info?.name) await apiJson("/api/camera", { method: "PATCH", body: JSON.stringify({ name }) });
-    await load();
-    return `Найден поток ${r.main.width}x${r.main.height}${r.has_sub ? " и второй, облегчённый" : ""}. Сохранено.`;
+    const stale = await reread(load);
+    return `Найден поток ${r.main.width}x${r.main.height}${r.has_sub ? " и второй, облегчённый" : ""}. Сохранено${stale}`;
   };
 
   const main = info.profiles?.find((p) => !p.is_substream);
@@ -673,8 +676,7 @@ function UsersTab() {
     setMsg("");
     try {
       await apiJson(path, { method, body: body && JSON.stringify(body) });
-      await load();
-      setMsg(done);
+      setMsg(done + (await reread(load)));
       return true;
     } catch (e) {
       setMsg(errText(e));
@@ -718,7 +720,7 @@ function UsersTab() {
               {!u.enabled && <span className="ml-2 text-sm text-red-600">отключён</span>}
             </span>
             <span className="flex flex-wrap gap-x-4 gap-y-2 text-sm text-neutral-600">
-              <button onClick={() => { setPassFor(passFor?.id === u.id ? null : u); setPass(""); }}>
+              <button disabled={busy} onClick={() => { setPassFor(passFor?.id === u.id ? null : u); setPass(""); }}>
                 Сменить пароль
               </button>
               {u.id !== me?.id && (

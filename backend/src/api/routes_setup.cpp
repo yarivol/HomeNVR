@@ -136,9 +136,13 @@ void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::st
             if (c_name.has_value() && !c_rtsp.has_value()) {
                 bool found = false;
                 try {
+                    const auto before = db.tx(discovery::snapshot);
                     const auto streams =
                         discovery::find_streams(*c_ip, c_port, *c_user, *c_pass);
-                    db.tx([&](pqxx::work& w) { discovery::save(w, key_hex, streams, c_rtsp_sub.has_value()); });
+                    db.tx([&](pqxx::work& w) {
+                        if (discovery::snapshot(w) == before)
+                            discovery::save(w, key_hex, streams, c_rtsp_sub.has_value());
+                    });
                     found = streams.main.has_value();
                 } catch (const std::exception& e) {
                     // и при сбое базы: администратор уже создан, а с ошибкой мастер предложил

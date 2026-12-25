@@ -346,8 +346,19 @@ api -X POST $BASE/api/camera/autodetect -d "{$CAM}" >/dev/null
 sleep 5 # запись и камера ещё переподключаются
 check "автопоиск всё возвращает" until_ok 60 status_is recording running
 check "камера снова на связи" until_ok 60 status_is camera connected
+docker pause homenvr-test-onvif >/dev/null
+LATE=$(mktemp)
+curl -s -m 60 -b "$JAR" $BASE/api/camera/autodetect -d "{$CAM}" > "$LATE" &
+SEARCH=$!
+sleep 1
+api -X PATCH $BASE/api/camera -d '{"name":"Двор"}' >/dev/null
+docker unpause homenvr-test-onvif >/dev/null
+wait $SEARCH
+check "поиск закончился позже чужих правок и их не затёр" grep -q 'изменили с другого устройства' "$LATE"
+rm -f "$LATE"
 api -X PATCH $BASE/api/camera -d '{"rtsp_url":"","rtsp_sub_url":""}' >/dev/null
 check "потока нет: «Сохранить» ищет его само" grep -q '"camera_found":true' <(api -X PATCH $BASE/api/camera -d "{$CAM}")
+sleep 5 # запись и камера ещё переподключаются
 check "и запись идёт" until_ok 60 status_is recording running
 check "камера и правда на связи" until_ok 60 status_is camera connected
 
@@ -541,7 +552,18 @@ sql "INSERT INTO recordings (camera_id, started_at, ended_at, duration, file_pat
 sql "UPDATE system_settings SET value='0.01' WHERE key='max_storage_usage'" >/dev/null
 check "старые записи удалены" until_ok 90 sql_is "SELECT count(*) FROM recordings WHERE ended_at < '$OLD' AND file_path <> 'camera/stuck.mp4'" 0
 check "файл не удалился: запись о нём цела" sql_is "SELECT count(*) FROM recordings WHERE file_path='camera/stuck.mp4'" 1
-sql "UPDATE system_settings SET value='0.9' WHERE key='max_storage_usage'" >/dev/null
+# записей столько, что очистка занята ими надолго
+sql "INSERT INTO recordings (camera_id, started_at, ended_at, duration, file_path, file_size, codec)
+     SELECT 1, now() - interval '9 days' + n * interval '1 s', now() - interval '9 days' + n * interval '1 s', interval '1 s',
+            'camera/old/' || n || '.mp4', 1, 'h264' FROM generate_series(1, 5000) n" >/dev/null
+OLD_ROWS="SELECT count(*) FROM recordings WHERE file_path LIKE 'camera/old/%'"
+until_ok 30 sql_is "SELECT ($OLD_ROWS) < 5000" t
+api -X PATCH $BASE/api/admin/settings -d '{"overwrite_enabled":false}' >/dev/null
+LEFT=$(sql "$OLD_ROWS")
+sleep 12
+check "перезапись запретили посреди очистки: дальше не стирается" sql_is "SELECT ($OLD_ROWS) > 0 AND ($OLD_ROWS) >= $LEFT - 1" t
+sql "UPDATE system_settings SET value='0.9' WHERE key='max_storage_usage'; DELETE FROM recordings WHERE file_path LIKE 'camera/old/%';
+     UPDATE system_settings SET value='true' WHERE key='overwrite_enabled'" >/dev/null
 check "неверная настройка объяснена словами" grep -q 'от 50 до 95' \
   <(api -X PATCH $BASE/api/admin/settings -d '{"max_storage_usage":0.1}')
 api -X PATCH $BASE/api/admin/settings -d '{"recording_mode":"continuous"}' >/dev/null

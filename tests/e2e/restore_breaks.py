@@ -26,9 +26,11 @@ if [ -n "$FAIL" ] && [[ "$*" == "$FAIL"* ]]; then exit 1; fi
 [[ "$*" != *pg_restore* ]] || echo восстановлена >> "$LOG"
 """
 RESTORE = "exec -i homenvr-postgres pg_restore"
+KEY = "a1" * 32
 
 
-def case(name, new, had_env=True, slow="", fail="", sig=None, times=1, after=1.0, nginx=True, cwd="."):
+def case(name, new, had_env=True, slow="", fail="", sig=None, times=1, after=1.0, nginx=True, cwd=".",
+         key=KEY):
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
         for folder in ("scripts", "nginx", "bin", "tmp", "data/config", "backup/config"):
@@ -38,7 +40,7 @@ def case(name, new, had_env=True, slow="", fail="", sig=None, times=1, after=1.0
         (d / "data/config/secret_key").write_text("прежний")
         if had_env:
             (d / ".env").write_text("прежний")
-        for file, text in {"config/secret_key": "новый", "config/extra": "x", "env": "новый", "nginx.conf": "nginx",
+        for file, text in {"config/secret_key": key + "\n", "config/extra": "x", "env": "новый", "nginx.conf": "nginx",
                            "homenvr.dump": "PGDMP"}.items():
             (d / "backup" / file).write_text(text)
         if not nginx:
@@ -59,14 +61,14 @@ def case(name, new, had_env=True, slow="", fail="", sig=None, times=1, after=1.0
             time.sleep(after)
             os.killpg(run.pid, sig)  # как Ctrl+C в терминале: сигнал получают все запущенные команды
         out = run.communicate(timeout=60)[0]
-        log = (d / "log").read_text().splitlines()
+        log = (d / "log").read_text().splitlines() if (d / "log").exists() else [""]
         env_now = (d / ".env").read_text() if (d / ".env").exists() else None
-        got = {"ключ": (d / "data/config/secret_key").read_text(), ".env": env_now,
+        got = {"ключ": (d / "data/config/secret_key").read_text().strip(), ".env": env_now,
                "файл из бэкапа": (d / "data/config/extra").exists(), "база": "восстановлена" in log,
                "запущена": log[-1] in ("compose up -d", "восстановлена") and "compose up -d" in log,
                "мусор": bool(list((d / "tmp").iterdir()))}
-        want = {"ключ": "новый" if new else "прежний", ".env": "новый" if new else "прежний" if had_env else None,
-                "файл из бэкапа": new, "база": new, "запущена": True, "мусор": False}
+        want = {"ключ": key if new else "прежний", ".env": "новый" if new else "прежний" if had_env else None,
+                "файл из бэкапа": new, "база": new, "запущена": key == KEY, "мусор": False}
         if got == want:
             return 0
         print(f"{name}: должно быть {want}, а вышло {got}\n{out}", *log, sep="\n  ")
@@ -83,5 +85,6 @@ failed = sum([
     case("Ctrl+C дважды, пока база принимает пароль", new=False, slow="exec -i homenvr-postgres psql",
          sig=signal.SIGINT, times=2, after=0.8),
     case("в бэкапе нет nginx.conf, а путь к нему от другой папки", new=True, nginx=False, cwd="nginx"),
+    case("ключ в бэкапе обрезан: систему даже не останавливаем", new=False, key=KEY[:40]),
 ])
 sys.exit(1 if failed else 0)

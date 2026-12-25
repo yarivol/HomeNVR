@@ -1,6 +1,7 @@
 "use client";
 
 // HLS-плеер: hls.js (MSE), в Safari на iPhone — нативный HLS.
+import { api } from "@/lib/api";
 import Hls from "hls.js";
 import { useEffect, useRef, useState } from "react";
 
@@ -156,7 +157,9 @@ export default function HlsPlayer({ src, live = false, controls = true, rate = 1
       video.addEventListener("loadedmetadata", toStart);
       let fails = 0;
       const onError = () => {
-        // Код ответа здесь не узнать. В архиве это обрыв связи или уже удалённая копия
+        // Код ответа здесь не узнать. Если кончилась сессия, этот запрос откроет страницу входа
+        api("/api/auth/me").catch(() => {});
+        // В архиве это обрыв связи или уже удалённая копия
         if (live || (!worked && ++fails <= 3)) later(load);
         else if (worked && handlers.current.onLost) lost();
         else fail("Не удалось воспроизвести видео");
@@ -175,6 +178,7 @@ export default function HlsPlayer({ src, live = false, controls = true, rate = 1
       };
     }
     setError("Браузер не поддерживает потоковое видео");
+    return () => video.removeEventListener("playing", onPlaying);
   }, [src, live, startAt, ref]);
 
   // скорость сбрасывается при смене источника — выставляем и по умолчанию

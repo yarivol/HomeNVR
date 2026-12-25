@@ -74,13 +74,14 @@ std::string make_segment_path(const std::string& root, const std::unordered_set<
 }
 
 void save_row(db::Database& db, const std::string& root, const SegmentIndex::Row& row) {
+    bool existed = false;
     if (row.ended > 0) {
-        const bool known = db.tx([&](pqxx::work& w) {
+        existed = db.tx([&](pqxx::work& w) {
             return !w.exec_params("SELECT 1 FROM recordings WHERE file_path=$1", row.path).empty();
         });
         // Пока строка ждала базу, файл могла вернуть в архив и тут же стереть очистка
         std::error_code ec;
-        if (!known && !fs::exists(fs::path(root) / row.path, ec) && !ec) return;
+        if (!existed && !fs::exists(fs::path(root) / row.path, ec) && !ec) return;
     }
     db.tx([&](pqxx::work& w) {
         if (row.gone) {
@@ -91,6 +92,7 @@ void save_row(db::Database& db, const std::string& root, const SegmentIndex::Row
         // если связь пропала сразу после прошлого сохранения
         const auto known = w.exec_params("SELECT max(id) FROM recordings WHERE file_path=$1", row.path);
         long long id = known[0][0].is_null() ? 0 : known[0][0].as<long long>();
+        if (id == 0 && existed) return;  // очистка стёрла его только что
         if (id == 0)
             id = w.exec_params(
                       "INSERT INTO recordings (camera_id, started_at, file_path, codec, width, height) "

@@ -79,7 +79,7 @@ LiveConfig::Changed LiveConfig::compare(const State& before, const State& now) {
     return c;
 }
 
-void LiveConfig::refresh() {
+LiveConfig::Changed LiveConfig::refresh() {
     std::lock_guard one(refresh_mutex_);
     State now = read();
     const Changed changed = compare(state_, now);  // state_ меняется только здесь
@@ -88,15 +88,17 @@ void LiveConfig::refresh() {
         state_ = std::move(now);
     }
     if (on_change_ && (changed.camera || changed.recorder || changed.motion)) on_change_(changed);
+    return changed;
 }
 
-void LiveConfig::try_refresh() {
+LiveConfig::Changed LiveConfig::try_refresh() {
     try {
-        refresh();
+        return refresh();
     } catch (const pqxx::broken_connection&) {  // о пропаже базы в логе уже есть
     } catch (const std::exception& e) {
         spdlog::error("settings: не прочитаны, действуют прежние: {}", e.what());
     }
+    return {};
 }
 
 std::string LiveConfig::camera_url(bool prefer_sub) const {

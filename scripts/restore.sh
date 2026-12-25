@@ -64,7 +64,8 @@ finish() {
 trap finish EXIT
 trap 'exit 130' INT TERM HUP
 # проверяем до остановки: с негодным файлом система должна остаться как была
-if ! tar -xzf "$BACKUP" -C "$TMP" 2>/dev/null || [ ! -s "$TMP/config/secret_key" ] ||
+if ! tar -xzf "$BACKUP" -C "$TMP" 2>/dev/null ||
+  ! tr -d '[:space:]' 2>/dev/null <"$TMP/config/secret_key" | grep -qxE '[0-9a-fA-F]{64}' ||
   [ "$(head -c 5 "$TMP/homenvr.dump" 2>/dev/null)" != PGDMP ]; then
   echo "Файл повреждён или это не бэкап HomeNVR. Ничего не изменено."
   exit 1

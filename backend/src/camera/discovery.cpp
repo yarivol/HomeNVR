@@ -48,6 +48,12 @@ void save_url(pqxx::work& w, const std::string& key_hex, bool is_sub, const std:
         is_sub ? "sub" : "main", is_sub, crypto::encrypt(url, key_hex), width, height);
 }
 
+std::string snapshot(pqxx::work& w) {
+    return w.exec("SELECT COALESCE((SELECT c::text FROM camera c WHERE id=1), '') || "
+                  "COALESCE((SELECT string_agg(p::text, ' ' ORDER BY id) FROM camera_profiles p), '')")[0][0]
+        .as<std::string>();
+}
+
 void save(pqxx::work& w, const std::string& key_hex, const Result& r, bool keep_sub) {
     if (r.main) save_url(w, key_hex, false, r.main->url, r.main->width, r.main->height);
     if (r.main && !keep_sub)

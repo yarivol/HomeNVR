@@ -70,7 +70,7 @@ export default function ArchivePage() {
   const [rate, setRate] = useState(1);
   const [range, setRange] = useState<{ from: number | null; to: number | null }>({ from: null, to: null });
   const [exporting, setExporting] = useState(false);
-  const [files, setFiles] = useState<string[]>([]);
+  const [files, setFiles] = useState<{ day: string; urls: string[] }>({ day: "", urls: [] });
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const requestRef = useRef(0); // номер последнего запроса просмотра: поздние ответы отбрасываем
   const busyRef = useRef<Promise<unknown> | null>(null); // видео, которое сервер сейчас готовит
@@ -166,7 +166,6 @@ export default function ArchivePage() {
     setMessage("");
     setLoadError("");
     setRange({ from: null, to: null });
-    setFiles([]);
     const target = pendingRef.current;
     setViewFrom(target ? Math.floor(target / HOUR) * HOUR : bounds.from);
 
@@ -300,9 +299,9 @@ export default function ArchivePage() {
     if (range.from === null || range.to === null) return;
     setExporting(true);
     setMessage("");
-    setFiles([]);
+    setFiles({ day, urls: [] });
     try {
-      await downloadRange(range.from, range.to, (url) => setFiles((f) => [...f, url]));
+      await downloadRange(range.from, range.to, (url) => setFiles((f) => ({ day, urls: [...f.urls, url] })));
     } catch (err) {
       const text = err instanceof Error ? err.message : "Ошибка";
       // пока файл готовился, могли открыть другой день
@@ -451,11 +450,11 @@ export default function ArchivePage() {
           >
             {exporting ? "Готовим файл…" : "Скачать MP4"}
           </button>
-          {files.length > 1 && (
+          {files.urls.length > 1 && (
             // второй файл подряд браузер мог и не сохранить
             <p className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-neutral-600">
-              Камера меняла формат видео, поэтому файлов несколько:
-              {files.map((url, i) => (
+              Камера меняла формат видео, поэтому файлов за {files.day.split("-").reverse().join(".")} несколько:
+              {files.urls.map((url, i) => (
                 <a key={url} href={url} download className="underline underline-offset-2">Часть {i + 1}</a>
               ))}
             </p>

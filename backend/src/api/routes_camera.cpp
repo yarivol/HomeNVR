@@ -76,13 +76,6 @@ std::optional<OnvifProfile> recording_profile(OnvifClient& onvif, const std::vec
     return first;
 }
 
-// Всё, что известно о камере, одной строкой: сравнить, не настроил ли её кто-то ещё
-std::string snapshot(pqxx::work& w) {
-    return w.exec("SELECT COALESCE((SELECT c::text FROM camera c WHERE id=1), '') || "
-                  "COALESCE((SELECT string_agg(p::text, ' ' ORDER BY id) FROM camera_profiles p), '')")[0][0]
-        .as<std::string>();
-}
-
 }  // namespace
 
 void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::string& key_hex,
@@ -244,7 +237,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
             // Без поиска здесь отвечало бы «Сохранено», а запись так и не началась бы
             std::optional<bool> found;
             if (!v_rtsp && !v_enabled) try {
-                const auto before = db.tx(snapshot);
+                const auto before = db.tx(discovery::snapshot);
                 const auto c = load_creds(db, key_hex).value_or(Creds{});
                 if (!c.ip.empty() && saved_url(db, key_hex, false).empty()) {
                     found = false;
@@ -252,8 +245,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                     const bool keep_sub = v_rtsp_sub || !saved_url(db, key_hex, true).empty();
                     const auto streams = discovery::find_streams(c.ip, c.port, c.user, c.pass);
                     const bool current = db.tx([&](pqxx::work& w) {
-                        // Поиск шёл секунды, и камеру могли настроить с другого устройства
-                        if (snapshot(w) != before) return false;
+                        if (discovery::snapshot(w) != before) return false;
                         discovery::save(w, key_hex, streams, keep_sub);
                         return true;
                     });
@@ -370,6 +362,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
             const auto body = json_object(req);
             if (!body) return json_error(400, "Некорректный JSON");
             Creds c;
+            const auto before = db.tx(discovery::snapshot);
             const auto saved = load_creds(db, key_hex);
             try {
                 c = creds_from(body, saved);
@@ -389,14 +382,19 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                 return json_error(400, "Камера не отдала адрес потока. Укажите RTSP URL вручную");
 
             try {
-                db.tx([&](pqxx::work& w) {
+                const bool current = db.tx([&](pqxx::work& w) {
+                    if (discovery::snapshot(w) != before) return false;
                     w.exec("INSERT INTO camera (id) VALUES (1) ON CONFLICT (id) DO NOTHING");
                     w.exec_params(
                         "UPDATE camera SET ip_address=$1, onvif_port=$2, username=$3, password_encrypted=$4, "
                         "updated_at=now() WHERE id=1",
                         c.ip, c.port, c.user, crypto::encrypt(c.pass, key_hex));
                     discovery::save(w, key_hex, found);
+                    return true;
                 });
+                if (!current)
+                    return json_error(409, "Пока шёл поиск, настройки камеры изменили с другого устройства. "
+                                           "Обновите страницу");
             } catch (const pqxx::broken_connection&) {
                 throw;
             } catch (const std::exception& e) {
@@ -404,8 +402,8 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                 return json_error(500, "Внутренняя ошибка сервера");
             }
             spdlog::info("admin: потоки камеры найдены через ONVIF");
-            settings.try_refresh();
-            reload_streams();  // и при прежних настройках: камера могла не принимать пароль, а теперь пускает
+            // и при прежних настройках: камера могла не принимать пароль, а теперь пускает
+            if (!settings.try_refresh().camera) reload_streams();
 
             crow::json::wvalue res;
             res["ok"] = true;

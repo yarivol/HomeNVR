@@ -107,6 +107,11 @@ int main() {
     // Записи, не закрытые прошлым запуском (отключение питания, OOM, SIGKILL)
     try {
         SegmentWriter::recover_unfinished(db, cfg.recordings_path);
+    } catch (const pqxx::broken_connection& e) {
+        // Повторит следующий запуск. Продолжать нельзя: такая запись до перезапуска считалась бы
+        // идущей, и архив обещал бы видео за всё время простоя
+        spdlog::error("database: {}", e.what());
+        return 1;
     } catch (const std::exception& e) {
         spdlog::error("recovery of active recordings failed: {}", e.what());
     }

@@ -108,6 +108,8 @@ void CameraManager::run() {
         int error = 0;
         if (!live && sharing_) sharing_->knock();
         const bool seen = live || rtsp::probe(url, 10, &running_, nullptr, &denied, nullptr, &error);
+        // Настройки сменили, пока мы подключались: этот итог относится к прежним
+        if (reload_requested_) continue;
         // иначе рекордер перестал бы и пробовать, а место у камеры ему так и не освободили бы
         if (others_ms_ && no_places(error, others_ms_())) denied = false;
         if (seen) {
