@@ -94,9 +94,11 @@ void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::st
             }
 
             try {
-                const bool created = db.tx([&](pqxx::work& w) {
+                bool created = false;
+                settings.change([&](pqxx::work& w) {
                     // два запроса одновременно: проверка выше пропустила бы оба
-                    if (!w.exec("SELECT 1 FROM users LIMIT 1").empty()) return false;
+                    created = w.exec("SELECT 1 FROM users LIMIT 1").empty();
+                    if (!created) return;
                     const auto role = w.exec("SELECT id FROM roles WHERE name = 'ADMIN'");
                     w.exec_params("INSERT INTO users (username, password_hash, role_id) VALUES ($1, $2, $3)",
                                   username, hash, role[0]["id"].as<int>());
@@ -117,7 +119,6 @@ void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::st
                     }
                     w.exec("UPDATE system_settings SET value = 'true', updated_at = now() "
                            "WHERE key = 'setup_completed'");
-                    return true;
                 });
                 if (!created) return json_error(403, "Система уже настроена");
             } catch (const pqxx::broken_connection&) {
@@ -139,11 +140,11 @@ void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::st
                     const auto before = db.tx(discovery::snapshot);
                     const auto streams =
                         discovery::find_streams(*c_ip, c_port, *c_user, *c_pass);
-                    db.tx([&](pqxx::work& w) {
-                        if (discovery::snapshot(w) == before)
-                            discovery::save(w, key_hex, streams, c_rtsp_sub.has_value());
+                    settings.change([&](pqxx::work& w) {
+                        if (discovery::snapshot(w) != before) return;  // камеру уже настроили с другого устройства
+                        discovery::save(w, key_hex, streams, c_rtsp_sub.has_value());
+                        found = streams.main.has_value();
                     });
-                    found = streams.main.has_value();
                 } catch (const std::exception& e) {
                     // и при сбое базы: администратор уже создан, а с ошибкой мастер предложил
                     // бы повторить и получил бы отказ «Система уже настроена»
@@ -151,7 +152,6 @@ void register_setup_routes(crow::SimpleApp& app, db::Database& db, const std::st
                 }
                 res["camera_found"] = found;
             }
-            settings.try_refresh();
             return crow::response(200, res);
         });
 }

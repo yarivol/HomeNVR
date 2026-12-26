@@ -171,7 +171,8 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                 return json_error(400, "RTSP URL должен начинаться с rtsp://");
 
             try {
-                db.tx([&](pqxx::work& w) {
+                // Смена одного лишь названия запись не рвёт: сравниваются значения
+                settings.change([&](pqxx::work& w) {
                     // камера одна — строка с id=1 создаётся при первом сохранении
                     w.exec("INSERT INTO camera (id) VALUES (1) ON CONFLICT (id) DO NOTHING");
                     const auto old_ip = w.exec("SELECT ip_address FROM camera WHERE id=1")[0][0].as<std::string>("");
@@ -244,10 +245,10 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                     // второй поток вписали или убрали руками: его не трогаем
                     const bool keep_sub = v_rtsp_sub || !saved_url(db, key_hex, true).empty();
                     const auto streams = discovery::find_streams(c.ip, c.port, c.user, c.pass);
-                    const bool current = db.tx([&](pqxx::work& w) {
-                        if (discovery::snapshot(w) != before) return false;
-                        discovery::save(w, key_hex, streams, keep_sub);
-                        return true;
+                    bool current = false;
+                    settings.change([&](pqxx::work& w) {
+                        current = discovery::snapshot(w) == before;
+                        if (current) discovery::save(w, key_hex, streams, keep_sub);
                     });
                     if (current) found = streams.main.has_value();
                     else found.reset();
@@ -256,8 +257,6 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                 spdlog::error("camera: поиск потоков после сохранения не удался: {}", e.what());
             }
 
-            // Смена одного лишь названия запись не рвёт: сравниваются значения
-            settings.try_refresh();
             crow::json::wvalue res;
             res["ok"] = true;
             if (found) res["camera_found"] = *found;
@@ -377,24 +376,28 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                 return json_error(400, "Камера не принимает логин или пароль. Если он верный, подождите полчаса: "
                                        "после нескольких ошибок камера могла заблокировать вход");
             if (!found.onvif)
-                return json_error(400, "Камера не отвечает по ONVIF. Проверьте IP, порт, логин и пароль");
+                return json_error(400, "Камера не отвечает по ONVIF. Проверьте IP, порт, логин и пароль. Порт обычно 80, "
+                                       "но у Reolink 8000, у Tapo 2020, у камер с приложением XMEye 8899");
             if (!found.main)
                 return json_error(400, "Камера не отдала адрес потока. Укажите RTSP URL вручную");
 
             try {
-                const bool current = db.tx([&](pqxx::work& w) {
-                    if (discovery::snapshot(w) != before) return false;
+                bool current = false;
+                const auto changed = settings.change([&](pqxx::work& w) {
+                    current = discovery::snapshot(w) == before;
+                    if (!current) return;
                     w.exec("INSERT INTO camera (id) VALUES (1) ON CONFLICT (id) DO NOTHING");
                     w.exec_params(
                         "UPDATE camera SET ip_address=$1, onvif_port=$2, username=$3, password_encrypted=$4, "
                         "updated_at=now() WHERE id=1",
                         c.ip, c.port, c.user, crypto::encrypt(c.pass, key_hex));
                     discovery::save(w, key_hex, found);
-                    return true;
                 });
                 if (!current)
                     return json_error(409, "Пока шёл поиск, настройки камеры изменили с другого устройства. "
                                            "Обновите страницу");
+                // и при прежних настройках: камера могла не принимать пароль, а теперь пускает
+                if (!changed.camera) reload_streams();
             } catch (const pqxx::broken_connection&) {
                 throw;
             } catch (const std::exception& e) {
@@ -402,8 +405,6 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                 return json_error(500, "Внутренняя ошибка сервера");
             }
             spdlog::info("admin: потоки камеры найдены через ONVIF");
-            // и при прежних настройках: камера могла не принимать пароль, а теперь пускает
-            if (!settings.try_refresh().camera) reload_streams();
 
             crow::json::wvalue res;
             res["ok"] = true;
@@ -525,18 +526,19 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
             if ((v_fps && !new_fps && cfg.fps) || (v_br && !new_br && cfg.bitrate_kbps))
                 return json_error(400, "Укажите FPS и битрейт больше нуля");
 
-            // валидация по опциям камеры, если она их отдаёт
+            // Валидация по опциям камеры, если она их отдаёт. Форма присылает все поля сразу, а прежнее
+            // значение может быть и вне диапазона: у Axis «без ограничения» это 2147483647
             VideoEncoderOptions opts;
             if (onvif.get_video_encoder_options(profile->token, cfg.token, cfg.encoding, opts)) {
-                if ((v_w || v_h) && !opts.resolutions.empty()) {
+                if ((new_w != cfg.width || new_h != cfg.height) && !opts.resolutions.empty()) {
                     bool ok = false;
                     for (const auto& [w, h] : opts.resolutions)
                         if (w == new_w && h == new_h) { ok = true; break; }
                     if (!ok) return json_error(400, "Разрешение не поддерживается камерой");
                 }
-                if (v_fps && opts.fps_max > 0 && (new_fps < opts.fps_min || new_fps > opts.fps_max))
+                if (new_fps != cfg.fps && opts.fps_max > 0 && (new_fps < opts.fps_min || new_fps > opts.fps_max))
                     return json_error(400, "FPS вне диапазона камеры");
-                if (v_br && opts.bitrate_max > 0 && (new_br < opts.bitrate_min || new_br > opts.bitrate_max))
+                if (new_br != cfg.bitrate_kbps && opts.bitrate_max > 0 && (new_br < opts.bitrate_min || new_br > opts.bitrate_max))
                     return json_error(400, "Битрейт вне диапазона камеры");
             }
 

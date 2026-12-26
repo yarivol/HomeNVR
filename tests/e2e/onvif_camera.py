@@ -25,7 +25,7 @@ TRT = "{http://www.onvif.org/ver10/media/wsdl}"
 OASIS = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-"
 WSSE, WSU = "{%ssecext-1.0.xsd}" % OASIS, "{%sutility-1.0.xsd}" % OASIS
 
-video = {"w": 1280, "h": 720, "fps": 15, "kbps": 1024}
+video = {"w": 1280, "h": 720, "fps": 15, "kbps": 2147483647}  # битрейт «не ограничен», как у Axis
 
 
 def now():
@@ -102,7 +102,8 @@ def answer(name, op):
         return ("<trt:GetVideoEncoderConfigurationOptionsResponse><trt:Options>"
                 "<tt:JPEG><tt:ResolutionsAvailable><tt:Width>320</tt:Width><tt:Height>180</tt:Height></tt:ResolutionsAvailable>"
                 "<tt:FrameRateRange><tt:Min>1</tt:Min><tt:Max>5</tt:Max></tt:FrameRateRange></tt:JPEG><tt:H264>" + sizes
-                + "<tt:FrameRateRange><tt:Min>1</tt:Min><tt:Max>25</tt:Max></tt:FrameRateRange></tt:H264></trt:Options>"
+                + "<tt:FrameRateRange><tt:Min>1</tt:Min><tt:Max>25</tt:Max></tt:FrameRateRange></tt:H264><tt:Extension><tt:H264>"
+                "<tt:BitrateRange><tt:Min>64</tt:Min><tt:Max>8192</tt:Max></tt:BitrateRange></tt:H264></tt:Extension></trt:Options>"
                 "</trt:GetVideoEncoderConfigurationOptionsResponse>")
     if name == "SetVideoEncoderConfiguration":
         return "<trt:SetVideoEncoderConfigurationResponse/>" if set_video(op) else None

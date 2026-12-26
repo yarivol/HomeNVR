@@ -329,6 +329,9 @@ type VideoInfo = {
   };
 };
 
+// так камеры Axis отвечают, когда битрейт не ограничен
+const NO_LIMIT = 2147483647;
+
 function VideoTab() {
   const [info, setInfo] = useState<VideoInfo | null>(null);
   const [res, setRes] = useState("");        // "WxH"
@@ -360,7 +363,8 @@ function VideoTab() {
         method: "PATCH",
         body: JSON.stringify({ width: w, height: h, fps, bitrate_kbps: bitrate }),
       });
-      const now = `${r.config.width}x${r.config.height}, ${r.config.fps} fps, ${r.config.bitrate_kbps} кбит/с`;
+      const now = `${r.config.width}x${r.config.height}, ${r.config.fps} fps, ` +
+        (r.config.bitrate_kbps === NO_LIMIT ? "битрейт без ограничения" : `${r.config.bitrate_kbps} кбит/с`);
       setMsg(
         r.confirmed
           ? `Сохранено. Камера: ${now}`
@@ -389,6 +393,7 @@ function VideoTab() {
 
   const c = info.config!;
   const opts = info.options;
+  const unlimited = c.bitrate_kbps === NO_LIMIT;
 
   return (
     <div className={card}>
@@ -416,7 +421,9 @@ function VideoTab() {
         <input className={input} type="number" value={fps} onChange={(e) => setFps(Number(e.target.value))} />
       </Field>
       <Field label={`Битрейт, кбит/с${opts?.bitrate_max ? ` (допустимо ${opts.bitrate_min}-${opts.bitrate_max})` : ""}`}>
-        <input className={input} type="number" value={bitrate} onChange={(e) => setBitrate(Number(e.target.value))} />
+        <input className={input} type="number" value={bitrate === NO_LIMIT ? "" : bitrate}
+          placeholder={unlimited ? "без ограничения" : undefined}
+          onChange={(e) => setBitrate(Number(e.target.value) || (unlimited ? NO_LIMIT : 0))} />
       </Field>
 
       {msg && <p className="text-sm text-neutral-600">{msg}</p>}

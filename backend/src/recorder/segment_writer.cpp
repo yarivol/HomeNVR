@@ -56,19 +56,20 @@ std::string hour_dir(const std::tm& t) {
     return dir;
 }
 
-// Путь сегмента (ТЗ §19): camera/YYYY/MM/DD/HH/HHMM.mp4
-std::string make_segment_path(const std::string& root, const std::unordered_set<std::string>& taken) {
+// Путь сегмента (ТЗ §19): camera/YYYY/MM/DD/HH/HHMM.mp4. Занятые имена неизвестны (all_known = false):
+// тогда сразу с добавкой, которая не повторится
+std::string make_segment_path(const std::string& root, const std::unordered_set<std::string>& taken, bool all_known) {
     const std::tm t = local_now();
     const std::string dir = hour_dir(t);
     std::error_code ec;
     fs::create_directories(fs::path(root) / dir, ec);
 
-    for (int suffix = 0;; ++suffix) {
+    for (long long suffix = all_known ? 0 : std::llround(unix_now() * 1000);; ++suffix) {
         char name[32];
         if (suffix == 0)
             std::snprintf(name, sizeof(name), "%02d%02d.mp4", t.tm_hour, t.tm_min);
         else
-            std::snprintf(name, sizeof(name), "%02d%02d_%d.mp4", t.tm_hour, t.tm_min, suffix);
+            std::snprintf(name, sizeof(name), "%02d%02d_%lld.mp4", t.tm_hour, t.tm_min, suffix);
         const auto rel = (fs::path(dir) / name).generic_string();
         if (!fs::exists(fs::path(root) / rel, ec) && !taken.contains(rel)) return rel;
     }
@@ -140,7 +141,8 @@ void SegmentWriter::free_output() {
 // базы только после запуска и перевода часов: ждать её ответа на каждом файле нельзя
 std::string SegmentWriter::new_path() {
     const double offset = clock_offset();
-    if (!names_checked_ || std::abs(offset - *names_checked_) > kMaxStartFixSec) try {
+    const auto known = [&] { return names_checked_ && std::abs(offset - *names_checked_) <= kMaxStartFixSec; };
+    if (!known()) try {
         taken_ = db_.tx([](pqxx::work& w) {
             std::unordered_set<std::string> names;
             for (const auto& r : w.exec_params("SELECT file_path FROM recordings WHERE file_path COLLATE \"C\" >= $1",
@@ -152,7 +154,7 @@ std::string SegmentWriter::new_path() {
     } catch (const std::exception& e) {  // писать всё равно надо, спросим на следующем файле
         spdlog::warn("recorder: занятые имена файлов не прочитаны: {}", e.what());
     }
-    return make_segment_path(root_, taken_);
+    return make_segment_path(root_, taken_, known());
 }
 
 bool SegmentWriter::open(AVFormatContext* in, int video_idx, int audio_idx, double lead_sec) {

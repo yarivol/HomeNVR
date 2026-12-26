@@ -28,8 +28,11 @@ public:
     void set_on_change(std::function<void(const Changed&)> fn);
 
     // Перечитать из базы и применить то, что изменилось. Исключение: база не ответила
-    Changed refresh();
-    // То же без исключений: настройки уже сохранены, а сверка повторяется каждые несколько секунд
+    Changed refresh() { return change({}); }
+    // Сохранить и сразу применить. Новые настройки читаются в той же транзакции: иначе база, пропавшая
+    // сразу после сохранения, ответила бы «Сохранено», а работало бы всё по-старому. Исключение: не сохранилось
+    Changed change(const std::function<void(pqxx::work&)>& save);
+    // Сверка с базой без исключений: она повторяется каждые несколько секунд
     Changed try_refresh();
 
     // Адрес потока с логином и паролем, его нельзя писать в лог. prefer_sub: второй поток, если он есть
@@ -39,7 +42,7 @@ public:
     bool flag(const std::string& key, bool fallback) const;
 
 private:
-    State read();
+    State read(const std::function<void(pqxx::work&)>& save);
 
     db::Database& db_;
     const std::string key_hex_;

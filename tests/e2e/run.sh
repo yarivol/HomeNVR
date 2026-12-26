@@ -104,8 +104,11 @@ api -X PATCH $BASE/api/admin/settings -d '{"segment_duration_sec":60,"motion_min
 check "запись идёт" until_ok 60 status_is recording running
 check "ONVIF: варианты настроек только для H.264" grep -q '"fps_max":25' <(api $BASE/api/camera/video)
 COUNT=$(segments)
+check "битрейт вне диапазона камеры отклоняется" grep -q 'Битрейт вне диапазона' \
+  <(api -X PATCH $BASE/api/camera/video -d '{"bitrate_kbps":9000}')
+# страница присылает все поля, а прежний битрейт «без ограничения» в диапазон камеры не входит
 check "камера применила не всё: сказано, что на ней теперь" grep -q 'Сейчас на ней 1280x720, 20 fps' \
-  <(api -X PATCH $BASE/api/camera/video -d '{"fps":25}')
+  <(api -X PATCH $BASE/api/camera/video -d '{"fps":25,"bitrate_kbps":2147483647}')
 check "и поток открыт заново" until_ok 30 sql_ge "SELECT count(*) FROM recordings" $((COUNT + 1))
 check "видео на камере меняется через ONVIF" grep -q '"ok":true' <(api -X PATCH $BASE/api/camera/video -d '{"fps":12,"bitrate_kbps":2048}')
 check "есть закрытый сегмент" until_ok 150 sql_ge "SELECT count(*) FROM recordings WHERE ended_at IS NOT NULL AND duration > interval '50 s'" 1
@@ -407,6 +410,15 @@ sql "UPDATE camera SET enabled = false" >/dev/null
 check "выключенная камера больше не пишется" until_ok 20 status_is recording stopped
 sql "UPDATE camera SET enabled = true" >/dev/null
 check "включили: запись идёт" until_ok 40 status_is recording running
+# а здесь сохранилось, но прочитать новое уже не вышло: «Сохранено» значило бы, что камера выключена
+sql "CREATE FUNCTION hide() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN ALTER TABLE camera_profiles RENAME TO hidden; RETURN NULL; END';
+     CREATE TRIGGER hide AFTER UPDATE ON camera EXECUTE FUNCTION hide()" >/dev/null
+SAVED=$(api -X PATCH $BASE/api/camera -d '{"enabled":false}')
+check "не «Сохранено», если выключить камеру не вышло" bash -c "! grep -q '\"ok\":true' <<<'$SAVED'"
+sql "DROP FUNCTION hide CASCADE" >/dev/null
+sql "ALTER TABLE IF EXISTS hidden RENAME TO camera_profiles" >/dev/null 2>&1
+check "и в базе она осталась включённой" sql_is "SELECT enabled FROM camera" t
+check "запись идёт" until_ok 40 status_is recording running
 COUNT=$(segments)
 sleep 12
 check "без изменений запись не прерывается" test "$(segments)" -le $((COUNT + 1))

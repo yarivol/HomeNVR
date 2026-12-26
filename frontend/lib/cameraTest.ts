@@ -20,7 +20,8 @@ export function cameraTestText(r: CameraTest): string {
     ? `Камера отвечает${device ? ` (${device})` : ""}.`
     : r.onvif?.rejected
       ? "Камера отвечает."
-      : "По ONVIF камера не отвечает: проверьте адрес, порт, логин и пароль.";
+      : "По ONVIF камера не отвечает: проверьте адрес, порт, логин и пароль. " +
+        "Порт обычно 80, но у Reolink 8000, у Tapo 2020, у камер с приложением XMEye 8899.";
   const video = !r.rtsp
     ? r.onvif?.rejected
       ? rejectedText

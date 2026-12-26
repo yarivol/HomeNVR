@@ -170,7 +170,8 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, LiveConfig& s
 
             try {
                 std::string changed;
-                db.tx([&](pqxx::work& w) {
+                settings.change([&](pqxx::work& w) {  // запись и поиск движения подхватят на лету
+                    changed.clear();
                     for (const auto& key : body.keys()) {
                         if (!kSettingsRules.count(key)) continue;  // whitelist по правилам
                         // сериализуем значение обратно в JSON для JSONB-колонки
@@ -193,8 +194,6 @@ void register_admin_routes(crow::SimpleApp& app, db::Database& db, LiveConfig& s
                 spdlog::error("PATCH /api/admin/settings failed: {}", e.what());
                 return json_error(500, "Внутренняя ошибка сервера");
             }
-
-            settings.try_refresh();  // запись и поиск движения подхватят на лету
 
             crow::json::wvalue res;
             res["ok"] = true;

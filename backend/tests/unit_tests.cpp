@@ -8,9 +8,11 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <opencv2/imgproc.hpp>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -32,6 +34,7 @@
 #include "../src/recorder/dts_smoother.hpp"
 #include "../src/recorder/packet_tap.hpp"
 #include "../src/recorder/segment_index.hpp"
+#include "../src/recorder/segment_writer.hpp"
 #include "../src/storage/segment_path.hpp"
 
 namespace {
@@ -229,6 +232,12 @@ void test_onvif_profiles() {
         jpeg{"", "J", "", "JPEG", 320, 240}, huge_jpeg{"", "H", "", "JPEG", 4000, 3000},
         empty{"", "E", "", "", 0, 0};
     CHECK(order({small, big}) == "BS");
+    auto low = big;  // тот же кадр, но для слабого канала: у панорамных Bosch такой в списке первый
+    low.token = "L";
+    low.bitrate = 400;
+    auto high = big;
+    high.bitrate = 13000;
+    CHECK(order({small, low, high}) == "BLS");
     CHECK(order({jpeg, small, empty, big, huge_jpeg}) == "BS");  // MJPEG и пустые не годятся
     CHECK(order({jpeg}) == "J");                                 // но лучше, чем ничего
     CHECK(order({empty}) == "E");
@@ -343,8 +352,10 @@ void test_onvif_vendors() {
         VideoEncoderOptions o;
         CHECK(c.get_video_encoder_options("P1", "VP1", "H265", o) && o.fps_max == 25);
         VideoEncoderConfig cfg;
-        CHECK(!c.get_video_encoder_config("P1", cfg));  // 404
-        cfg.raw_xml = "<trt:Configuration token=\"V\"/>";
+        CHECK(c.get_video_encoder_config("P1", cfg));  // 404, но кодировщик описан и в профиле
+        CHECK(cfg.token == "VP1" && cfg.encoding == "H265" && cfg.width == 2560 && cfg.height == 1440);
+        CHECK(cfg.raw_xml.starts_with("<trt:Configuration token=\"VP1\"") && cfg.raw_xml.find("xmlns:tt=") != std::string::npos);
+        CHECK(!c.get_video_encoder_config("P4", cfg));  // такого профиля нет
         CHECK(!c.set_video_encoder_config(cfg));  // 404 вместо ответа камеры
     }
     {   // только HTTP Digest, даже для времени, и пустое тело при отказе
@@ -523,7 +534,6 @@ void test_connection_sharing() {
     CHECK(!no_places(AVERROR_HTTP_UNAUTHORIZED, now - 5'000, now));
 }
 
-// Рядом с архивом могут лежать чужие видео: своими считаем только файлы рекордера
 // Настройки сменили, пока идёт подключение: его итог относится к прежним, и показывать его нельзя
 void test_camera_reload() {
     CameraManager cam;
@@ -541,6 +551,7 @@ void test_camera_reload() {
     CHECK(events == "camera.reconnecting camera.disconnected ");  // второе при остановке
 }
 
+// Рядом с архивом могут лежать чужие видео: своими считаем только файлы рекордера
 void test_segment_names() {
     CHECK(storage::is_segment("camera/2026/12/24/21/2106.mp4") && storage::is_segment("camera/2026/12/24/21/2106_12.mp4"));
     for (const char* other : {"film.mp4", "camera/film.mp4", "camera/2026/12/24/21/film.mp4", "camera/2026/12/24/21/2106.mkv",
@@ -885,6 +896,21 @@ void test_probe_file() {
     }
     CHECK(hole < 0.1);
     CHECK(std::abs(ends[0] - 9.7) < 0.1 && std::abs(ends[1] - 9.7) < 0.1);
+
+    // База молчит, и какие имена заняты, не спросить: обычное имя может принадлежать видео
+    // с неподключённого диска
+    if (avformat_open_input(&in, (dir + "/ok.mp4").c_str(), nullptr, nullptr) == 0) {
+        db::Database down("");
+        SegmentWriter writer(down, dir + "/rec");
+        for (int i = 0; i < 2; ++i) CHECK(writer.open(in, 0, -1, 0));
+        std::set<std::string> names;
+        for (const auto& f : std::filesystem::recursive_directory_iterator(dir + "/rec"))
+            if (f.is_regular_file()) names.insert(std::filesystem::relative(f, dir + "/rec").generic_string());
+        CHECK(!names.empty());
+        for (const auto& name : names) CHECK(storage::is_segment(name) && name.find('_') != std::string::npos);
+        writer.close();
+        avformat_close_input(&in);
+    }
 
     media::VideoInfo info;
     CHECK(media::probe_file(dir + "/ok.mp4", info) == 0 && info.format == "h264 320x180 aac 44100/1");

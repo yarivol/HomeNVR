@@ -206,7 +206,7 @@ def lost_copy_is_requested_again(page, srv):
     page.goto(f"{BASE}/archive?at={iso(yesterday + timedelta(hours=10)).replace('+', '%2B')}")
     expect(page.get_by_text("Запись больше недоступна")).to_be_visible(timeout=5_000)
     bar = page.get_by_role("slider").bounding_box()
-    page.mouse.click(bar["x"] + 1, bar["y"] + 5)
+    page.mouse.click(bar["x"] + 1, bar["y"] + 32)
     wait("новая копия не запрошена", 10, lambda: len(srv.sessions) == 2)
     wait("видео не пошло", 15, lambda: page.evaluate("document.querySelector('video')?.currentTime > 1"))
 
@@ -428,6 +428,8 @@ def sleeping_phone_gets_its_file(page, srv):
     srv.custom["POST /api/export"] = lambda r: answer(r, {"id": 1})
     srv.custom["GET /api/export/1"] = lambda r: answer(r, {"status": "QUEUED"})
     downloads = []
+    srv.custom["GET /api/export/1/file"] = lambda r: r.fulfill(
+        body=b"mp4", content_type="video/mp4", headers={"Content-Disposition": "attachment; filename=a.mp4"})
     page.on("download", lambda d: downloads.append(d.url))
     page.clock.install()
     page.goto(f"{BASE}/archive")
@@ -535,6 +537,22 @@ def video_settings(page, srv):
     expect(page.get_by_text("подтвердить изменения не смогла")).to_be_visible()
 
 
+def video_no_limit(page, srv):
+    """битрейт без ограничения показан словами, а камере возвращается её же число"""
+    config = {"encoding": "H264", "width": 1920, "height": 960, "fps": 30, "bitrate_kbps": 2147483647}
+    srv.custom["GET /api/camera/video"] = lambda r: answer(r, {"onvif": True, "config": config})
+    srv.custom["PATCH /api/camera/video"] = lambda r: answer(r, {"ok": True, "confirmed": True, "config": config})
+    tab(page, "Видео")
+    bitrate = page.get_by_label("Битрейт")
+    expect(bitrate).to_have_value("")
+    expect(bitrate).to_have_attribute("placeholder", "без ограничения")
+    bitrate.fill("4000")
+    bitrate.fill("")
+    page.get_by_role("button", name="Применить на камере").click()
+    expect(page.get_by_text("битрейт без ограничения")).to_be_visible()
+    assert srv.sent("PATCH /api/camera/video")[0]["bitrate_kbps"] == 2147483647
+
+
 def tab_recovers(page, srv):
     """вкладка, открытая во время перезапуска сервера, оживает сама"""
     srv.custom["GET /api/admin/users"] = lambda r: answer(r, {"error": "База временно недоступна"}, 503)
@@ -623,7 +641,7 @@ SCENARIOS = [midnight_opens_next_day, finished_recording_plays_to_the_end, late_
              tab_recovers, events_recover, forget_archive, several_files_of_event, future_interval, failure_names_its_day,
              keyboard_stays_in_the_day, live_error_goes_away, native_player_retries, expired_session_on_zones,
              double_click_creates_one_user, blank_admin_name, links_survive_another_day, saved_but_not_reread,
-             expired_session_on_iphone]
+             expired_session_on_iphone, video_no_limit]
 
 if __name__ == "__main__":
     only = sys.argv[2:]

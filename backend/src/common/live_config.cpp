@@ -15,7 +15,7 @@ void LiveConfig::set_on_change(std::function<void(const Changed&)> fn) {
     on_change_ = std::move(fn);
 }
 
-LiveConfig::State LiveConfig::read() {
+LiveConfig::State LiveConfig::read(const std::function<void(pqxx::work&)>& save) {
     struct Row {
         std::string ip, port, user, password, enabled, url;
         bool has_url, is_sub;
@@ -25,6 +25,7 @@ LiveConfig::State LiveConfig::read() {
     db_.tx([&](pqxx::work& w) {
         rows.clear();
         s = {};
+        if (save) save(w);
         for (const auto& r : w.exec("SELECT c.ip_address, c.onvif_port::text, c.username, c.password_encrypted, "
                                     "c.enabled::text, COALESCE(p.rtsp_url_encrypted, ''), p.id IS NOT NULL, "
                                     "COALESCE(p.is_substream, false) "
@@ -79,9 +80,9 @@ LiveConfig::Changed LiveConfig::compare(const State& before, const State& now) {
     return c;
 }
 
-LiveConfig::Changed LiveConfig::refresh() {
+LiveConfig::Changed LiveConfig::change(const std::function<void(pqxx::work&)>& save) {
     std::lock_guard one(refresh_mutex_);
-    State now = read();
+    State now = read(save);
     const Changed changed = compare(state_, now);  // state_ меняется только здесь
     {
         std::lock_guard lock(mutex_);

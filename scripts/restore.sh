@@ -30,6 +30,7 @@ start_postgres() {
 TMP=$(mktemp -d)
 STOPPED=""  # система остановлена
 CHANGED=""  # настройки уже заменены, а база ещё нет
+RUNNING=""  # что в конце должно работать
 
 # Настройки ровно такими, какими были: и вернуть прежние, и убрать появившиеся из бэкапа
 roll_back() {
@@ -40,8 +41,8 @@ roll_back() {
   if [ -f "$OLD/env" ]; then cp "$OLD/env" .env || return 1; else rm -f .env; fi
 }
 
-# Что бы ни сорвалось (место, база, Ctrl+C), система должна работать: со старыми настройками,
-# если база осталась прежней, и с новыми, если она уже восстановлена
+# Что бы ни сорвалось (место, база, Ctrl+C), система должна остаться как была: со старыми настройками,
+# если база прежняя, и с новыми, если она уже восстановлена. Остановленную раньше не запускаем
 finish() {
   local code=$?
   trap - EXIT
@@ -49,7 +50,7 @@ finish() {
   set +e
   if [ -n "$CHANGED" ]; then
     [ "$code" -ne 0 ] || code=1
-    echo "Восстановить не удалось, возвращаю прежние настройки и запускаю систему как была"
+    echo "Восстановить не удалось, возвращаю всё как было"
     if ! roll_back; then
       echo "ВНИМАНИЕ: прежние настройки вернулись не полностью (кончилось место?). Они сохранены в $OLD:"
       echo "скопируйте config в data/config, env в .env и выполните docker compose up -d"
@@ -57,7 +58,9 @@ finish() {
     fi
     start_postgres
   fi
-  [ -z "$STOPPED" ] || $APART docker compose up -d
+  if [ -n "$STOPPED" ]; then
+    if [ -n "$RUNNING" ]; then $APART docker compose up -d $RUNNING; else $APART docker compose stop; fi
+  fi
   rm -rf "$TMP"
   exit "$code"
 }
@@ -81,6 +84,7 @@ mkdir -p "$OLD/config" data/config
 cp -r data/config/. "$OLD/config/"
 [ -f .env ] && cp .env "$OLD/env"
 
+RUNNING=$(docker ps --format '{{.Names}}' --filter 'name=^homenvr-(postgres|backend|frontend|nginx)$' | sed 's/^homenvr-//')
 STOPPED=1
 echo "==> Останавливаю backend/frontend"
 docker compose stop backend frontend nginx
@@ -105,6 +109,7 @@ trap '' INT TERM HUP
 $APART docker exec -i homenvr-postgres pg_restore -U "$PGUSER" -d "$PGDB" --clean --if-exists --single-transaction \
   < "$TMP/homenvr.dump"
 CHANGED=""
+RUNNING="backend frontend nginx"
 trap 'exit 130' INT TERM HUP
 
 echo "==> Запускаю систему"

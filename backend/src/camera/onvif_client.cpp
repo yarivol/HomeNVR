@@ -131,7 +131,7 @@ void arrange_profiles(std::vector<OnvifProfile>& profiles) {
     keep([](const OnvifProfile& p) { return p.width > 0 && p.height > 0; });
     keep([](const OnvifProfile& p) { return p.encoding != "JPEG" && p.encoding != "MPEG4"; });
     std::stable_sort(profiles.begin(), profiles.end(), [](const OnvifProfile& a, const OnvifProfile& b) {
-        return a.width * a.height > b.width * b.height;
+        return std::pair(a.width * a.height, a.bitrate) > std::pair(b.width * b.height, b.bitrate);
     });
 }
 
@@ -173,6 +173,7 @@ bool OnvifClient::get_profiles(std::vector<OnvifProfile>& out) {
         if (auto vec = find_node(profile, "VideoEncoderConfiguration")) {
             p.vec_token = vec.attribute("token").value();
             p.encoding = node_text(vec, "Encoding");
+            p.bitrate = find_node(vec, "BitrateLimit").text().as_int();
         }
         if (auto res = find_node(profile, "Resolution")) {
             p.width  = find_node(res, "Width").text().as_int();
@@ -212,59 +213,58 @@ bool OnvifClient::get_stream_uri(const std::string& profile_token, std::string& 
 bool OnvifClient::get_video_encoder_config(const std::string& profile_token, VideoEncoderConfig& out) {
     if (!resolve_media_url()) return false;
 
-    // узнаём token encoder-конфигурации нужного профиля
-    std::vector<OnvifProfile> profiles;
-    if (!get_profiles(profiles)) return false;
-    std::string vec_token;
-    for (const auto& p : profiles)
-        if (p.token == profile_token) { vec_token = p.vec_token; break; }
-    const std::string resp = request(media_url_,
-        "<trt:GetVideoEncoderConfigurations xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\"/>");
-    if (resp.empty()) return false;
-
-    pugi::xml_document doc;
-    if (!doc.load_string(resp.c_str())) return false;
+    pugi::xml_document profiles, doc;
+    if (!profiles.load_string(request(media_url_, kGetProfiles).c_str())) return false;
+    pugi::xml_node own;  // кодировщик, как он описан в самом профиле
+    for (const auto& p : find_all(profiles, "Profiles"))
+        if (profile_token == p.attribute("token").value()) {
+            own = find_node(p, "VideoEncoderConfiguration");
+            break;
+        }
+    const std::string own_token = own.attribute("token").value();
+    if (!doc.load_string(request(media_url_,
+            "<trt:GetVideoEncoderConfigurations xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\"/>").c_str()))
+        doc.reset();  // оборванный ответ: половину настроек камере возвращать нельзя
 
     // не все камеры говорят, какой кодировщик у профиля; угадывать можно, только если он один
     const auto configs = find_all(doc, "Configurations");
-    if (vec_token.empty() && configs.size() != 1) return false;
-    for (const auto& cfg : configs) {
-        if (!vec_token.empty() && vec_token != cfg.attribute("token").value()) continue;
+    pugi::xml_node cfg;
+    for (const auto& c : configs)
+        if (own_token.empty() ? configs.size() == 1 : own_token == c.attribute("token").value()) cfg = c;
+    if (!cfg) cfg = own;  // а часть камер не отдаёт их списком
+    if (!cfg) return false;
 
-        out.token    = cfg.attribute("token").value();
-        out.encoding = node_text(cfg, "Encoding");
-        out.quality  = static_cast<int>(node_text(cfg, "Quality").empty()
-                                            ? 0 : std::atof(node_text(cfg, "Quality").c_str()));
-        if (auto res = find_node(cfg, "Resolution")) {
-            out.width  = find_node(res, "Width").text().as_int();
-            out.height = find_node(res, "Height").text().as_int();
-        }
-        if (auto rc = find_node(cfg, "RateControl")) {
-            out.fps          = find_node(rc, "FrameRateLimit").text().as_int();
-            out.bitrate_kbps = find_node(rc, "BitrateLimit").text().as_int();
-        }
-
-        // при Set нужно вернуть ПОЛНУЮ конфигурацию. Готовим сразу элемент
-        // запроса: в ответе это <trt:Configurations>, а Set ждёт
-        // <trt:Configuration>; префиксы (tt: и др.) объявлены на конверте
-        // ответа — без переноса xmlns запрос был бы невалидным XML
-        pugi::xml_document tmp;
-        auto node = tmp.append_copy(cfg);
-        node.set_name("trt:Configuration");
-        for (pugi::xml_node up = cfg; up; up = up.parent())
-            for (const auto& attr : up.attributes())
-                if (std::strncmp(attr.name(), "xmlns", 5) == 0 && !node.attribute(attr.name()))
-                    node.append_attribute(attr.name()).set_value(attr.value());
-        if (!node.attribute("xmlns:trt")) node.append_attribute("xmlns:trt");
-        node.attribute("xmlns:trt").set_value(kMediaNs);
-        std::ostringstream oss;
-        node.print(oss, "", pugi::format_raw);
-        out.raw_xml = oss.str();
-        spdlog::info("onvif video config: {}x{} fps={} bitrate={} kbps ({})",
-                     out.width, out.height, out.fps, out.bitrate_kbps, out.encoding);
-        return !out.token.empty();
+    out.token    = cfg.attribute("token").value();
+    out.encoding = node_text(cfg, "Encoding");
+    out.quality  = static_cast<int>(std::atof(node_text(cfg, "Quality").c_str()));
+    if (auto res = find_node(cfg, "Resolution")) {
+        out.width  = find_node(res, "Width").text().as_int();
+        out.height = find_node(res, "Height").text().as_int();
     }
-    return false;
+    if (auto rc = find_node(cfg, "RateControl")) {
+        out.fps          = find_node(rc, "FrameRateLimit").text().as_int();
+        out.bitrate_kbps = find_node(rc, "BitrateLimit").text().as_int();
+    }
+
+    // при Set нужно вернуть ПОЛНУЮ конфигурацию. Готовим сразу элемент
+    // запроса: в ответе это <trt:Configurations>, а Set ждёт
+    // <trt:Configuration>; префиксы (tt: и др.) объявлены на конверте
+    // ответа — без переноса xmlns запрос был бы невалидным XML
+    pugi::xml_document tmp;
+    auto node = tmp.append_copy(cfg);
+    node.set_name("trt:Configuration");
+    for (pugi::xml_node up = cfg; up; up = up.parent())
+        for (const auto& attr : up.attributes())
+            if (std::strncmp(attr.name(), "xmlns", 5) == 0 && !node.attribute(attr.name()))
+                node.append_attribute(attr.name()).set_value(attr.value());
+    if (!node.attribute("xmlns:trt")) node.append_attribute("xmlns:trt");
+    node.attribute("xmlns:trt").set_value(kMediaNs);
+    std::ostringstream oss;
+    node.print(oss, "", pugi::format_raw);
+    out.raw_xml = oss.str();
+    spdlog::info("onvif video config: {}x{} fps={} bitrate={} kbps ({})",
+                 out.width, out.height, out.fps, out.bitrate_kbps, out.encoding);
+    return !out.token.empty();
 }
 
 bool OnvifClient::get_video_encoder_options(const std::string& profile_token,
@@ -330,8 +330,9 @@ bool OnvifClient::set_video_encoder_config(const VideoEncoderConfig& cfg) {
     auto root = doc.first_child();
 
     auto set_child_int = [](pugi::xml_node parent, const char* local, int value) {
-        if (auto node = find_node(parent, local))
-            node.text().set(std::to_string(value).c_str());
+        // прежнее значение возвращаем камере, как она его написала: 30.0 или 4294967295
+        const auto node = find_node(parent, local);
+        if (node && node.text().as_int() != value) node.text().set(std::to_string(value).c_str());
     };
     if (auto res = find_node(root, "Resolution")) {
         set_child_int(res, "Width", cfg.width);
