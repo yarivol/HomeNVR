@@ -431,7 +431,7 @@ export default function ArchivePage() {
                   step={1}
                   value={toTimeInput(range[k])}
                   onChange={(e) => setRange((r) => ({ ...r, [k]: timeOfDay(day, e.target.value) }))}
-                  className="rounded-xl border border-neutral-200 px-3 py-2"
+                  className="rounded-xl border border-neutral-200 bg-white px-3 py-2"
                 />
                 <button
                   className="self-start text-sm text-neutral-600 underline underline-offset-2 disabled:opacity-40"

@@ -107,7 +107,7 @@ COUNT=$(segments)
 check "битрейт вне диапазона камеры отклоняется" grep -q 'Битрейт вне диапазона' \
   <(api -X PATCH $BASE/api/camera/video -d '{"bitrate_kbps":9000}')
 # страница присылает все поля, а прежний битрейт «без ограничения» в диапазон камеры не входит
-check "камера применила не всё: сказано, что на ней теперь" grep -q 'Сейчас на ней 1280x720, 20 fps' \
+check "камера применила не всё: сказано, что на ней теперь" grep -q 'Сейчас на ней 1280x720, 20 fps"' \
   <(api -X PATCH $BASE/api/camera/video -d '{"fps":25,"bitrate_kbps":2147483647}')
 check "и поток открыт заново" until_ok 30 sql_ge "SELECT count(*) FROM recordings" $((COUNT + 1))
 check "видео на камере меняется через ONVIF" grep -q '"ok":true' <(api -X PATCH $BASE/api/camera/video -d '{"fps":12,"bitrate_kbps":2048}')

@@ -83,7 +83,11 @@ export default function HlsPlayer({ src, live = false, controls = true, rate = 1
     // Приоритет — hls.js: некоторые Chromium отвечают "maybe" на
     // canPlayType(mpegurl), но нативно HLS не играют. Нативный — только fallback.
     if (Hls.isSupported()) {
-      const hls = new Hls(live ? { liveSyncDurationCount: 3, maxLiveSyncPlaybackRate: 1.5 } : { startPosition: startAt });
+      // liveDurationInfinity: иначе длина эфира равна последнему полученному куску. При обрыве связи
+      // видео до него доигрывает, и Safari считает это концом ролика: ставит паузу и сам не продолжает
+      const hls = new Hls(
+        live ? { liveSyncDurationCount: 3, maxLiveSyncPlaybackRate: 1.5, liveDurationInfinity: true } : { startPosition: startAt },
+      );
       // Кусок эфира не короче паузы между опорными кадрами. У камер с H.264+ это 20 с, и
       // запас в три куска означал бы минуту отставания
       hls.on(Hls.Events.MANIFEST_LOADED, (_e, data) => {

@@ -25,7 +25,7 @@ const TABS: { id: Tab; label: string }[] = [
 ];
 
 const input =
-  "w-full rounded-xl border border-neutral-200 px-4 py-3 outline-none focus:border-neutral-400";
+  "w-full rounded-xl border border-neutral-200 bg-white px-4 py-3 outline-none focus:border-neutral-400";
 const btn =
   "rounded-xl bg-neutral-900 px-6 py-3 text-white active:opacity-80 disabled:opacity-40";
 const btnLight = "rounded-xl bg-neutral-100 px-6 py-3 active:opacity-70 disabled:opacity-40";
@@ -871,7 +871,7 @@ function LogsTab() {
         <select
           value={filter}
           onChange={(e) => setFilter(e.target.value as typeof filter)}
-          className="rounded-xl border border-neutral-200 px-3 py-2"
+          className="rounded-xl border border-neutral-200 bg-white px-3 py-2"
         >
           {LOG_LEVELS.map((l) => (
             <option key={l} value={l}>{l === "все" ? "Все уровни" : l}</option>

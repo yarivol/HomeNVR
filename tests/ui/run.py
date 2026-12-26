@@ -362,6 +362,16 @@ def live_error_goes_away(page, srv):
     expect(error).to_be_hidden(timeout=5_000)
 
 
+def live_never_ends(page, srv):
+    """у эфира нет конца: дойдя до него при обрыве связи, Safari ставит паузу и сам не продолжает"""
+    playlist = srv.video["index.m3u8"].replace(b"#EXT-X-ENDLIST", b"").replace(b"#EXT-X-PLAYLIST-TYPE:VOD", b"")
+    srv.custom["GET /stream/live/index.m3u8"] = lambda r: r.fulfill(
+        body=playlist, content_type="application/vnd.apple.mpegurl")
+    page.goto(BASE)
+    wait("эфир не пошёл", 20, lambda: page.evaluate("document.querySelector('video')?.currentTime > 0.5"))
+    assert page.evaluate("document.querySelector('video').duration === Infinity")
+
+
 def native_player_retries(page, srv):
     """родной плеер (iPhone): связь моргнула при открытии архива, видео всё равно играет"""
     page.add_init_script("delete window.MediaSource; delete window.ManagedMediaSource; delete window.WebKitMediaSource")
@@ -639,7 +649,7 @@ SCENARIOS = [midnight_opens_next_day, finished_recording_plays_to_the_end, late_
              autoplay_blocked, several_files, sleeping_phone_gets_its_file, logout_failure, events_without_websocket,
              only_changed_settings_are_sent, camera_form, camera_without_stream, rtsp_only_camera, video_settings,
              tab_recovers, events_recover, forget_archive, several_files_of_event, future_interval, failure_names_its_day,
-             keyboard_stays_in_the_day, live_error_goes_away, native_player_retries, expired_session_on_zones,
+             keyboard_stays_in_the_day, live_error_goes_away, live_never_ends, native_player_retries, expired_session_on_zones,
              double_click_creates_one_user, blank_admin_name, links_survive_another_day, saved_but_not_reread,
              expired_session_on_iphone, video_no_limit]
 

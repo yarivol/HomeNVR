@@ -6,6 +6,7 @@
 #include <spdlog/spdlog.h>
 
 #include <chrono>
+#include <limits>
 #include <optional>
 #include <thread>
 #include <vector>
@@ -565,8 +566,9 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
                     return json_error(400, "Камера не применила значения");
                 reload_streams();  // что-то всё же сменилось, и заголовок потока уже другой
                 return json_error(400, "Камера применила не всё. Сейчас на ней " + std::to_string(verify.width) + "x" +
-                                       std::to_string(verify.height) + ", " + std::to_string(verify.fps) + " fps, " +
-                                       std::to_string(verify.bitrate_kbps) + " кбит/с");
+                                       std::to_string(verify.height) + ", " + std::to_string(verify.fps) + " fps" +
+                                       (verify.bitrate_kbps == std::numeric_limits<int>::max()  // «без ограничения»
+                                            ? "" : ", " + std::to_string(verify.bitrate_kbps) + " кбит/с"));
             }
 
             spdlog::info("admin: камера приняла настройки видео: {}x{} fps={} bitrate={}, проверено={}",

@@ -1,0 +1,76 @@
+name: iPhone
+
+# Только вручную: маков у GitHub мало, и очередь на них бывает долгой
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  # На маках GitHub Docker либо не работает, либо не оставляет места симулятору. Поэтому система
+  # здесь, а её порт пробрасывается на мак
+  system:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start HomeNVR
+        run: |
+          printf 'POSTGRES_USER=homenvr\nPOSTGRES_PASSWORD=password\nPOSTGRES_DB=homenvr\n' > .env
+          mkdir -p data/config && openssl rand -hex 32 > data/config/secret_key
+          docker compose -f docker-compose.yml -f tests/e2e/docker-compose.test.yml up -d --build
+          for i in $(seq 60); do curl -sf http://localhost/api/setup/status && break; sleep 2; done
+          curl -sf http://localhost/api/setup -H 'Content-Type: application/json' -d '{"username":"admin","password":"password1","camera":{"name":"Двор","ip":"onvif","onvif_port":8899,"username":"cam","password":"p@ss#1&x"}}'
+      - name: Tunnel
+        run: |
+          curl -fsSLo cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x cloudflared
+          nohup ./cloudflared tunnel --url tcp://localhost:80 > tunnel.log 2>&1 &
+          for i in $(seq 30); do grep -oE '[a-z0-9-]+\.trycloudflare\.com' tunnel.log | head -1 > host.txt; [ -s host.txt ] && break; sleep 2; done
+          cat host.txt; [ -s host.txt ] || { cat tunnel.log; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with: { name: tunnel, path: host.txt, retention-days: 1 }
+      - name: Wait for iPhone
+        run: |
+          for i in $(seq 240); do
+            gh api repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs --jq '[.jobs[] | select(.name | startswith("safari")) | .status == "completed"] | all' | grep -q true && break
+            sleep 15
+          done
+      - if: always()
+        run: docker logs --tail 150 homenvr-backend; tail -20 tunnel.log
+
+  safari:
+    strategy:
+      fail-fast: false
+      matrix: { ios: [26, 18] }
+    runs-on: macos-15
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare
+        run: |
+          brew install -q cloudflared
+          python3 -m venv ~/py && ~/py/bin/pip install -q selenium pillow
+          sudo safaridriver --enable
+          for i in $(seq 120); do gh run download $GITHUB_RUN_ID -n tunnel 2>/dev/null && break; sleep 10; done
+          nohup cloudflared access tcp --hostname "$(cat host.txt)" --url localhost:8088 > client.log 2>&1 &
+          for i in $(seq 30); do curl -sf http://localhost:8088/api/setup/status && break; sleep 2; done
+          curl -sf http://localhost:8088/api/setup/status || { cat client.log; exit 1; }
+      - name: Safari
+        run: |
+          RT=$(xcrun simctl list runtimes -j | python3 -c "import json,sys; print([x for x in json.load(sys.stdin)['runtimes'] if x['isAvailable'] and x['name'].startswith('iOS ${{ matrix.ios }}')][-1]['identifier'])")
+          DEV=$(xcrun simctl list devicetypes -j | python3 -c "import json,sys; print([x['identifier'] for x in json.load(sys.stdin)['devicetypes'] if x['name']=='iPhone 16'][0])")
+          ID=$(xcrun simctl create nvr "$DEV" "$RT"); xcrun simctl boot $ID; xcrun simctl bootstatus $ID -b > /dev/null
+          echo "=== $RT"
+          xcrun simctl openurl $ID http://localhost:8088/login || true; sleep 30
+          ~/py/bin/python tests/iphone/run.py http://localhost:8088 $ID shots
+      - if: always()
+        run: mkdir -p shots; cp client.log shots/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 'shots-${{ matrix.ios }}', path: shots }
