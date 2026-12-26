@@ -904,8 +904,9 @@ void test_probe_file() {
         SegmentWriter writer(down, dir + "/rec");
         for (int i = 0; i < 2; ++i) CHECK(writer.open(in, 0, -1, 0));
         std::set<std::string> names;
+        // рядом на миг появляется .check, которым рекордер проверяет диск
         for (const auto& f : std::filesystem::recursive_directory_iterator(dir + "/rec"))
-            if (f.is_regular_file()) names.insert(std::filesystem::relative(f, dir + "/rec").generic_string());
+            if (f.path().extension() == ".mp4") names.insert(std::filesystem::relative(f, dir + "/rec").generic_string());
         CHECK(!names.empty());
         for (const auto& name : names) CHECK(storage::is_segment(name) && name.find('_') != std::string::npos);
         writer.close();

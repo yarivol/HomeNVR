@@ -1,0 +1,90 @@
+name: Sanitizers
+
+# Модульные и сквозной тесты на backend'е, собранном с проверкой гонок (TSan), памяти и
+# неопределённого поведения (ASan, UBSan). Вручную: около часа, запускать после правок в C++
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [thread, "address,undefined"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare
+        run: |
+          sudo sysctl vm.mmap_rnd_bits=28  # с настройкой Ubuntu TSan не запускается
+          K='${{ matrix.kind }}'
+          sed -i "s#-DCMAKE_BUILD_TYPE=Release#-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS='-fsanitize=$K -fno-omit-frame-pointer -O1' -DCMAKE_EXE_LINKER_FLAGS='-fsanitize=$K'#
+                  s#^    libopencv-dev \\\\\$#    libopencv-dev libtsan2 libasan8 libubsan1 \\\\#
+                  s#&& build/unit-tests\$#\&\& true#" backend/Dockerfile
+          [ "$(grep -c 'fsanitize\|libtsan2\|&& true' backend/Dockerfile)" = 4 ]  # Dockerfile изменился: поправьте замены
+          # эти библиотеки собраны без проверки, их внутренние блокировки TSan не видит
+          printf 'called_from_lib:%s\n' libavformat.so libavcodec.so libavutil.so libopencv_core.so libpq.so > backend/db/tsan.supp
+          # Номер процесса в контейнере всегда один и тот же, поэтому у каждого запуска свой файл отчёта.
+          # Освобождённую память ASan придерживает, и проверка её роста без quarantine_size_mb не прошла бы
+          cat > backend/db/san.sh <<'S'
+          L=/san/r$(date +%s%N)
+          export TSAN_OPTIONS="exitcode=0 ignore_noninstrumented_modules=1 suppressions=/san.supp log_path=$L"
+          export ASAN_OPTIONS="quarantine_size_mb=1:thread_local_quarantine_size_kb=64:log_path=$L"
+          export UBSAN_OPTIONS="print_stacktrace=1 log_path=$L"
+          exec "$@"
+          S
+          mkdir -m 1777 ~/san
+          cat > /tmp/backend.yml <<S
+            backend:
+              command: sh /app/db/san.sh homenvr-backend
+              volumes:
+                - $HOME/san:/san
+                - ./backend/db/tsan.supp:/san.supp:ro
+          S
+          sed -i '/^services:/r /tmp/backend.yml' tests/e2e/docker-compose.test.yml
+          echo "SAN=docker run -v $HOME/san:/san -v $PWD/backend/db/tsan.supp:/san.supp:ro -v $PWD/backend/db/san.sh:/san.sh:ro -v /tmp/bad.cpp:/bad.cpp:ro unit-tests" >> $GITHUB_ENV
+
+      - name: Build
+        run: docker build -t unit-tests --target test backend
+
+      # Программа с гонкой и утечкой. Если отчёта о ней нет, то и остальному верить нельзя
+      - name: Control
+        run: |
+          cat > /tmp/bad.cpp <<'S'
+          #include <cstdlib>
+          #include <thread>
+          int x;
+          void* volatile p;
+          int main() {
+              std::thread a([] { x++; }), b([] { x++; });
+              a.join();
+              b.join();
+              p = malloc(77);
+              p = nullptr;
+          }
+          S
+          $SAN sh -c 'g++ -g -fsanitize=${{ matrix.kind }} /bad.cpp -o /bad && sh /san.sh /bad' || true
+          sudo grep -h SUMMARY ~/san/r*
+          sudo find ~/san -type f -delete
+
+      - name: Unit tests
+        run: $SAN sh /san.sh build/unit-tests
+
+      - name: End-to-end test
+        if: always()
+        env:
+          KEEP: 1
+          COMPOSE_FILE: docker-compose.yml:tests/e2e/docker-compose.test.yml  # restore.sh зовёт docker compose без -f
+        run: |
+          bash tests/e2e/run.sh
+          docker inspect -f '{{.Config.Cmd}}' homenvr-backend | grep san.sh
+
+      - name: Reports
+        if: always()
+        run: |
+          [ -z "$(ls ~/san)" ] || { sudo sh -c "cat $HOME/san/*"; exit 1; }
