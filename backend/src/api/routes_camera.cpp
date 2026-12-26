@@ -430,7 +430,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
         const auto& c = *creds;
         if (c.ip.empty()) {
             res["onvif"] = false;
-            res["error"] = "ONVIF недоступен — не задан IP-адрес камеры";
+            res["error"] = "ONVIF недоступен: не задан IP-адрес камеры";
             return crow::response(200, res);
         }
         OnvifClient onvif(c.ip, c.port, c.user, c.pass);
@@ -503,7 +503,7 @@ void register_camera_routes(crow::SimpleApp& app, db::Database& db, const std::s
 
             const auto& c = *creds;
             if (c.ip.empty())
-                return json_error(400, "ONVIF недоступен — не задан IP-адрес камеры");
+                return json_error(400, "ONVIF недоступен: не задан IP-адрес камеры");
             OnvifClient onvif(c.ip, c.port, c.user, c.pass);
 
             std::vector<OnvifProfile> profiles;

@@ -106,7 +106,7 @@ std::string validate_setting(const std::string& key, const crow::json::rvalue& v
                         const double val = z[f].is_number() ? z[f].get<double>() : -1.0;
                         // !(...) — отклоняет и NaN
                         if (!(val >= 0 && val <= 1))
-                            return key + ": координаты зон — доли кадра 0..1";
+                            return key + ": координаты зон должны быть долями кадра от 0 до 1";
                     }
                 }
                 return {};
